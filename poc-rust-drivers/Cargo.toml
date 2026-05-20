@@ -1,0 +1,19 @@
+[package]
+name = "xreal-imu-poc"
+version = "0.1.0"
+edition = "2024"
+default-run = "xreal-imu-poc"
+
+[lib]
+name = "xreal_imu"
+crate-type = ["cdylib", "staticlib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+ar-drivers = "0.4.3"
+fusion-ahrs = "0.4.0"
+hidapi = { version = "2.6.6", default-features = false, features = ["macos-shared-device"] }
+nalgebra = "0.34"
+
+[patch.crates-io]
+ar-drivers = { path = "vendor/ar-drivers" }
