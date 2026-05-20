@@ -2,17 +2,15 @@
 //  GameViewController.swift
 //  XrealPOC2
 //
-//  Created by Benaventi Fuentes on 5/17/26.
-//
 
 import Cocoa
 import MetalKit
 
-// Our macOS specific view controller
 class GameViewController: NSViewController {
 
     var renderer: Renderer!
     var mtkView: MTKView!
+    private var eventMonitor: Any?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -22,13 +20,13 @@ class GameViewController: NSViewController {
             return
         }
 
-        // Select the device to render with.  We choose the default device
-        guard let defaultDevice = MTLCreateSystemDefaultDevice() else {
+        guard let device = MTLCreateSystemDefaultDevice() else {
             print("Metal is not supported on this device")
             return
         }
 
-        mtkView.device = defaultDevice
+        mtkView.device = device
+        self.mtkView = mtkView
 
         guard let newRenderer = Renderer(metalKitView: mtkView) else {
             print("Renderer cannot be initialized")
@@ -36,9 +34,63 @@ class GameViewController: NSViewController {
         }
 
         renderer = newRenderer
-
         renderer.mtkView(mtkView, drawableSizeWillChange: mtkView.drawableSize)
-
         mtkView.delegate = renderer
+
+        setupKeyboardMonitor()
+    }
+
+    deinit {
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    private func setupKeyboardMonitor() {
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.modifierFlags.contains(.command) {
+                return event
+            }
+            return self?.handleKeyDown(event) ?? event
+        }
+    }
+
+    private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        guard let renderer = renderer else { return event }
+
+        switch event.keyCode {
+        case 33:       // [ — decrease IPD
+            renderer.adjustIPD(by: -0.001)
+            return nil
+        case 30:       // ] — increase IPD
+            renderer.adjustIPD(by: 0.001)
+            return nil
+        case 15:       // R — recenter head tracking
+            renderer.recenter()
+            return nil
+        case 123:      // ← — move quad 5 cm left
+            renderer.adjustQuadPosition(by: SIMD3(-0.05, 0, 0))
+            return nil
+        case 124:      // → — move quad 5 cm right
+            renderer.adjustQuadPosition(by: SIMD3(0.05, 0, 0))
+            return nil
+        case 125:      // ↓ — move quad 5 cm down
+            renderer.adjustQuadPosition(by: SIMD3(0, -0.05, 0))
+            return nil
+        case 126:      // ↑ — move quad 5 cm up
+            renderer.adjustQuadPosition(by: SIMD3(0, 0.05, 0))
+            return nil
+        case 43:       // , — move quad 10 cm farther
+            renderer.adjustQuadPosition(by: SIMD3(0, 0, -0.10))
+            return nil
+        case 47:       // . — move quad 10 cm closer
+            renderer.adjustQuadPosition(by: SIMD3(0, 0, 0.10))
+            return nil
+        case 53:       // Escape — quit
+            NSApp.terminate(nil)
+            return nil
+        default:
+            return event
+        }
     }
 }

@@ -2,326 +2,383 @@
 //  Renderer.swift
 //  XrealPOC2
 //
-//  Created by Benaventi Fuentes on 5/17/26.
-//
-
-// Our platform independent renderer class
 
 import Metal
 import MetalKit
 import simd
 
-// The 256 byte aligned size of our uniform structure
-let alignedUniformsSize = (MemoryLayout<Uniforms>.size + 0xFF) & -0x100
-
-let maxBuffersInFlight = 3
-
-enum RendererError: Error {
-    case badVertexDescriptor
-}
-
 class Renderer: NSObject, MTKViewDelegate {
 
-    public let device: MTLDevice
+    let device: MTLDevice
     let commandQueue: MTLCommandQueue
-    var dynamicUniformBuffer: MTLBuffer
-    var pipelineState: MTLRenderPipelineState
-    var depthState: MTLDepthStencilState
-    var colorMap: MTLTexture
+    let pipelineState: MTLRenderPipelineState
+    let positionBuffer: MTLBuffer
+    let uvBuffer: MTLBuffer
+    let texture: MTLTexture
+    let samplerState: MTLSamplerState
 
-    let inFlightSemaphore = DispatchSemaphore(value: maxBuffersInFlight)
+    var imu: XrealIMU?
+    var referenceQuaternion: simd_quatf?
+    var ipd: Float = 0.063
+    var frameCount: Int = 0
 
-    var uniformBufferOffset = 0
+    // POC 4B — live screen capture source. `screenCapture` is set by the
+    // AppDelegate after the renderer is constructed. Each draw, we ask it
+    // for the most recent frame and bind that texture instead of the
+    // static `texture` POC 4A loaded from `test-image.png`. Until the
+    // first capture frame arrives (or if Screen Recording permission is
+    // denied), `latestTexture()` returns nil and we fall back to the
+    // static test image so the user always sees *something*.
+    var screenCapture: ScreenCapture?
 
-    var uniformBufferIndex = 0
+    // POC 4A — mutable quad position so the user can move the rectangle
+    // around the world with the arrow keys. Vertex positions live in the
+    // quad's local frame (centered at origin); this translation places it
+    // in the world before view+projection.
+    private var quadWorldPosition = SIMD3<Float>(0, 0, -2)
+    private let minQuadZ: Float = -0.3  // closest allowed (negative = in front of camera)
 
-    var uniforms: UnsafeMutablePointer<Uniforms>
+    // POC 3C — motion prediction. End-to-end latency from IMU sample to
+    // pixels on the OLEDs is roughly: ~1 ms IMU/Rust pipeline + ~1 ms
+    // Swift poll + ~16.7 ms render+present at 60 Hz + ~3 ms OLED pixel
+    // response = ~20 ms. We extrapolate the AHRS quaternion forward by
+    // this interval using the latest angular velocity so the rendered
+    // pose matches where the head actually IS when the frame appears,
+    // not where it was when we polled.
+    var predictionAheadMs: Float = 20.0
 
-    var projectionMatrix: matrix_float4x4 = matrix_float4x4()
+    // Stability-based reference capture. We sample latestQuaternion() at ~10 Hz
+    // (every 6 frames at 60 fps) into a ring buffer of 20 samples == 2 s history,
+    // and capture the reference the first time the max pairwise axis-angle
+    // distance in that window drops below `stabilityAngleThreshold`. This
+    // replaces the old fixed-time 2 s warmup, which was too short for the AHRS
+    // to converge after the new NED-aligned fusion settings landed.
+    private var stabilityBuffer: [simd_quatf] = []
+    private let stabilityBufferCapacity = 20
+    private let stabilitySampleStride = 6
+    // Sentinel that ensures the first sample passes the stride check without
+    // triggering a `frameCount - Int.min` arithmetic-overflow trap.
+    private var lastSampleFrame: Int = -1_000_000
+    // 2° spread. Empirically determined from wear-test: 0.5° (from the
+    // original prompt) was achievable only with the glasses sitting on a
+    // desk. A user wearing the glasses on their head and sitting still
+    // typically produces 1°–2° of jitter from breathing + micro-movement,
+    // and the AHRS itself contributes some noise during its rejection
+    // window after recent motion. 2° converges in a few seconds for a
+    // still-sitting user without capturing during real head motion.
+    private let stabilityAngleThreshold: Float = 2.0 * (.pi / 180.0)
+    private var calibrationStartTime: CFAbsoluteTime?
+    // When the user presses R, we don't capture the reference immediately —
+    // we re-run the stability gate so we don't lock in a reference while the
+    // AHRS is still settling after recent motion.
+    private var pendingRecenter: Bool = false
 
-    var rotation: Float = 0
-
-    var mesh: MTKMesh
+    let verticalFOV: Float = 22.0 * (.pi / 180.0)
 
     @MainActor
     init?(metalKitView: MTKView) {
-        self.device = metalKitView.device!
-        self.commandQueue = self.device.makeCommandQueue()!
+        guard let device = metalKitView.device else { return nil }
+        self.device = device
 
-        let uniformBufferSize = alignedUniformsSize * maxBuffersInFlight
+        guard let queue = device.makeCommandQueue() else { return nil }
+        self.commandQueue = queue
 
-        self.dynamicUniformBuffer = self.device.makeBuffer(length:uniformBufferSize,
-                                                           options:[MTLResourceOptions.storageModeShared])!
+        metalKitView.colorPixelFormat = .bgra8Unorm_srgb
+        metalKitView.depthStencilPixelFormat = .invalid
+        metalKitView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
-        self.dynamicUniformBuffer.label = "UniformBuffer"
-
-        uniforms = UnsafeMutableRawPointer(dynamicUniformBuffer.contents()).bindMemory(to:Uniforms.self, capacity:1)
-
-        metalKitView.depthStencilPixelFormat = MTLPixelFormat.depth32Float_stencil8
-        metalKitView.colorPixelFormat = MTLPixelFormat.bgra8Unorm_srgb
-        metalKitView.sampleCount = 1
-
-        let mtlVertexDescriptor = Renderer.buildMetalVertexDescriptor()
-
-        do {
-            pipelineState = try Renderer.buildRenderPipelineWithDevice(device: device,
-                                                                       metalKitView: metalKitView,
-                                                                       mtlVertexDescriptor: mtlVertexDescriptor)
-        } catch {
-            print("Unable to compile render pipeline state.  Error info: \(error)")
+        guard let library = device.makeDefaultLibrary(),
+              let vertFunc = library.makeFunction(name: "vertexShader"),
+              let fragFunc = library.makeFunction(name: "fragmentShader") else {
+            print("Failed to load shader functions")
             return nil
         }
 
-        let depthStateDescriptor = MTLDepthStencilDescriptor()
-        depthStateDescriptor.depthCompareFunction = MTLCompareFunction.less
-        depthStateDescriptor.isDepthWriteEnabled = true
-        self.depthState = device.makeDepthStencilState(descriptor:depthStateDescriptor)!
+        let pipelineDesc = MTLRenderPipelineDescriptor()
+        pipelineDesc.vertexFunction = vertFunc
+        pipelineDesc.fragmentFunction = fragFunc
+        pipelineDesc.colorAttachments[0].pixelFormat = metalKitView.colorPixelFormat
 
         do {
-            mesh = try Renderer.buildMesh(device: device, mtlVertexDescriptor: mtlVertexDescriptor)
+            self.pipelineState = try device.makeRenderPipelineState(descriptor: pipelineDesc)
         } catch {
-            print("Unable to build MetalKit Mesh. Error info: \(error)")
+            print("Pipeline state creation failed: \(error)")
             return nil
         }
 
-        do {
-            colorMap = try Renderer.loadTexture(device: device, textureName: "ColorMap")
-        } catch {
-            print("Unable to load texture. Error info: \(error)")
+        // 16:9 quad in local space, centered at origin. World placement is
+        // applied via a translation matrix in draw(in:) so the user can
+        // move it with the arrow keys.
+        let halfW: Float = 0.4   // 0.8 m wide
+        let halfH: Float = 0.225 // 0.45 m tall
+        let positions: [SIMD4<Float>] = [
+            SIMD4(-halfW, -halfH, 0, 1), SIMD4( halfW, -halfH, 0, 1), SIMD4( halfW,  halfH, 0, 1),
+            SIMD4(-halfW, -halfH, 0, 1), SIMD4( halfW,  halfH, 0, 1), SIMD4(-halfW,  halfH, 0, 1),
+        ]
+        // UVs flip v because image origin is top-left while quad local +y
+        // points up. Bottom-left=(0,1), bottom-right=(1,1), top-right=(1,0),
+        // top-left=(0,0).
+        let uvs: [SIMD2<Float>] = [
+            SIMD2(0, 1), SIMD2(1, 1), SIMD2(1, 0),
+            SIMD2(0, 1), SIMD2(1, 0), SIMD2(0, 0),
+        ]
+        guard let pb = device.makeBuffer(bytes: positions,
+                                          length: positions.count * MemoryLayout<SIMD4<Float>>.stride,
+                                          options: .storageModeShared),
+              let ub = device.makeBuffer(bytes: uvs,
+                                          length: uvs.count * MemoryLayout<SIMD2<Float>>.stride,
+                                          options: .storageModeShared) else {
+            print("Failed to create vertex buffers")
             return nil
         }
+        self.positionBuffer = pb
+        self.uvBuffer = ub
+
+        // Load the test image. Bundled as a top-level resource by Xcode's
+        // synchronized file group.
+        let loader = MTKTextureLoader(device: device)
+        let textureOptions: [MTKTextureLoader.Option: Any] = [
+            .SRGB: true,
+            .generateMipmaps: true,
+            .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
+        ]
+        guard let url = Bundle.main.url(forResource: "test-image", withExtension: "png") else {
+            print("Failed to locate test-image.png in bundle")
+            return nil
+        }
+        do {
+            self.texture = try loader.newTexture(URL: url, options: textureOptions)
+        } catch {
+            print("Texture load failed: \(error)")
+            return nil
+        }
+
+        let samplerDesc = MTLSamplerDescriptor()
+        samplerDesc.minFilter = .linear
+        samplerDesc.magFilter = .linear
+        samplerDesc.mipFilter = .linear
+        samplerDesc.sAddressMode = .clampToEdge
+        samplerDesc.tAddressMode = .clampToEdge
+        guard let sampler = device.makeSamplerState(descriptor: samplerDesc) else {
+            print("Failed to create sampler state")
+            return nil
+        }
+        self.samplerState = sampler
 
         super.init()
-
     }
 
-    class func buildMetalVertexDescriptor() -> MTLVertexDescriptor {
-        // Create a Metal vertex descriptor specifying how vertices will by laid out for input into our render
-        //   pipeline and how we'll layout our Model IO vertices
-
-        let mtlVertexDescriptor = MTLVertexDescriptor()
-
-        mtlVertexDescriptor.attributes[VertexAttribute.position.rawValue].format = MTLVertexFormat.float3
-        mtlVertexDescriptor.attributes[VertexAttribute.position.rawValue].offset = 0
-        mtlVertexDescriptor.attributes[VertexAttribute.position.rawValue].bufferIndex = BufferIndex.meshPositions.rawValue
-
-        mtlVertexDescriptor.attributes[VertexAttribute.texcoord.rawValue].format = MTLVertexFormat.float2
-        mtlVertexDescriptor.attributes[VertexAttribute.texcoord.rawValue].offset = 0
-        mtlVertexDescriptor.attributes[VertexAttribute.texcoord.rawValue].bufferIndex = BufferIndex.meshGenerics.rawValue
-
-        mtlVertexDescriptor.layouts[BufferIndex.meshPositions.rawValue].stride = 12
-        mtlVertexDescriptor.layouts[BufferIndex.meshPositions.rawValue].stepRate = 1
-        mtlVertexDescriptor.layouts[BufferIndex.meshPositions.rawValue].stepFunction = MTLVertexStepFunction.perVertex
-
-        mtlVertexDescriptor.layouts[BufferIndex.meshGenerics.rawValue].stride = 8
-        mtlVertexDescriptor.layouts[BufferIndex.meshGenerics.rawValue].stepRate = 1
-        mtlVertexDescriptor.layouts[BufferIndex.meshGenerics.rawValue].stepFunction = MTLVertexStepFunction.perVertex
-
-        return mtlVertexDescriptor
+    func recenter() {
+        // Don't capture immediately. The user often presses R right after
+        // moving (e.g., after putting the glasses on, after yawing), when
+        // the AHRS is still settling. Capturing a still-converging reference
+        // makes the rendered scene appear to drift afterward. Instead,
+        // re-run the stability gate: clear the buffer, set a pending flag,
+        // and let draw(in:) capture once the spread settles below
+        // `stabilityAngleThreshold`.
+        pendingRecenter = true
+        stabilityBuffer.removeAll()
+        calibrationStartTime = CFAbsoluteTimeGetCurrent()
+        print("Recenter requested — hold still…")
     }
 
-    @MainActor
-    class func buildRenderPipelineWithDevice(device: MTLDevice,
-                                             metalKitView: MTKView,
-                                             mtlVertexDescriptor: MTLVertexDescriptor) throws -> MTLRenderPipelineState {
-        /// Build a render state pipeline object
-
-        let library = device.makeDefaultLibrary()
-
-        let vertexFunction = library?.makeFunction(name: "vertexShader")
-        let fragmentFunction = library?.makeFunction(name: "fragmentShader")
-
-        let pipelineDescriptor = MTLRenderPipelineDescriptor()
-        pipelineDescriptor.label = "RenderPipeline"
-        pipelineDescriptor.rasterSampleCount = metalKitView.sampleCount
-        pipelineDescriptor.vertexFunction = vertexFunction
-        pipelineDescriptor.fragmentFunction = fragmentFunction
-        pipelineDescriptor.vertexDescriptor = mtlVertexDescriptor
-
-        pipelineDescriptor.colorAttachments[0].pixelFormat = metalKitView.colorPixelFormat
-        pipelineDescriptor.depthAttachmentPixelFormat = metalKitView.depthStencilPixelFormat
-        pipelineDescriptor.stencilAttachmentPixelFormat = metalKitView.depthStencilPixelFormat
-
-        return try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
+    func adjustIPD(by delta: Float) {
+        ipd += delta
+        print(String(format: "IPD: %.1f mm", ipd * 1000))
     }
 
-    class func buildMesh(device: MTLDevice,
-                         mtlVertexDescriptor: MTLVertexDescriptor) throws -> MTKMesh {
-        /// Create and condition mesh data to feed into a pipeline using the given vertex descriptor
-
-        let metalAllocator = MTKMeshBufferAllocator(device: device)
-
-        let mdlMesh = MDLMesh.newBox(withDimensions: SIMD3<Float>(4, 4, 4),
-                                     segments: SIMD3<UInt32>(2, 2, 2),
-                                     geometryType: MDLGeometryType.triangles,
-                                     inwardNormals:false,
-                                     allocator: metalAllocator)
-
-        let mdlVertexDescriptor = MTKModelIOVertexDescriptorFromMetal(mtlVertexDescriptor)
-
-        guard let attributes = mdlVertexDescriptor.attributes as? [MDLVertexAttribute] else {
-            throw RendererError.badVertexDescriptor
+    func adjustQuadPosition(by delta: SIMD3<Float>) {
+        quadWorldPosition += delta
+        // Clamp so the quad never crosses to or past the camera. Z is
+        // negative in front of the camera; values closer to 0 are nearer.
+        if quadWorldPosition.z > minQuadZ {
+            quadWorldPosition.z = minQuadZ
         }
-        attributes[VertexAttribute.position.rawValue].name = MDLVertexAttributePosition
-        attributes[VertexAttribute.texcoord.rawValue].name = MDLVertexAttributeTextureCoordinate
-
-        mdlMesh.vertexDescriptor = mdlVertexDescriptor
-
-        return try MTKMesh(mesh:mdlMesh, device:device)
+        print(String(format: "Quad position: (x=%+.2f, y=%+.2f, z=%+.2f) m",
+                     quadWorldPosition.x, quadWorldPosition.y, quadWorldPosition.z))
     }
 
-    class func loadTexture(device: MTLDevice,
-                           textureName: String) throws -> MTLTexture {
-        /// Load texture data with optimal parameters for sampling
+    // MARK: - Matrix helpers
 
-        let textureLoader = MTKTextureLoader(device: device)
-
-        let textureLoaderOptions = [
-            MTKTextureLoader.Option.textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
-            MTKTextureLoader.Option.textureStorageMode: NSNumber(value: MTLStorageMode.`private`.rawValue)
-        ]
-
-        return try textureLoader.newTexture(name: textureName,
-                                            scaleFactor: 1.0,
-                                            bundle: nil,
-                                            options: textureLoaderOptions)
-
+    private func perspectiveMatrix(fovY: Float, aspect: Float, near: Float, far: Float) -> float4x4 {
+        let yScale = 1.0 / tan(fovY / 2.0)
+        let xScale = yScale / aspect
+        let zScale = far / (near - far)
+        return float4x4(columns: (
+            SIMD4(xScale, 0, 0, 0),
+            SIMD4(0, yScale, 0, 0),
+            SIMD4(0, 0, zScale, -1),
+            SIMD4(0, 0, zScale * near, 0)
+        ))
     }
 
-    private func updateDynamicBufferState() {
-        /// Update the state of our uniform buffers before rendering
-
-        uniformBufferIndex = (uniformBufferIndex + 1) % maxBuffersInFlight
-
-        uniformBufferOffset = alignedUniformsSize * uniformBufferIndex
-
-        uniforms = UnsafeMutableRawPointer(dynamicUniformBuffer.contents() + uniformBufferOffset).bindMemory(to:Uniforms.self, capacity:1)
+    private func translationMatrix(_ t: SIMD3<Float>) -> float4x4 {
+        return float4x4(columns: (
+            SIMD4(1, 0, 0, 0),
+            SIMD4(0, 1, 0, 0),
+            SIMD4(0, 0, 1, 0),
+            SIMD4(t.x, t.y, t.z, 1)
+        ))
     }
 
-    private func updateGameState() {
-        /// Update any game state before rendering
-
-        uniforms[0].projectionMatrix = projectionMatrix
-
-        let rotationAxis = SIMD3<Float>(1, 1, 0)
-        let modelMatrix = matrix4x4_rotation(radians: rotation, axis: rotationAxis)
-        let viewMatrix = matrix4x4_translation(0.0, 0.0, -8.0)
-        uniforms[0].modelViewMatrix = simd_mul(viewMatrix, modelMatrix)
-        rotation += 0.01
+    // Largest pairwise axis-angle distance in the buffer, in radians.
+    // Uses |q1 · q2| (4-D dot, abs handles the q / -q double cover).
+    private func maxPairwiseAxisAngle(_ quats: [simd_quatf]) -> Float {
+        var minAbsDot: Float = 1.0
+        for i in 0..<quats.count {
+            let vi = quats[i].vector
+            for j in (i + 1)..<quats.count {
+                let vj = quats[j].vector
+                let d = abs(vi.x * vj.x + vi.y * vj.y + vi.z * vj.z + vi.w * vj.w)
+                if d < minAbsDot { minAbsDot = d }
+            }
+        }
+        return 2.0 * acos(max(-1.0, min(1.0, minAbsDot)))
     }
+
+    // MARK: - MTKViewDelegate
 
     func draw(in view: MTKView) {
-        /// Per frame updates hare
+        frameCount += 1
+        // Diagnostic: prove draw(in:) is running by emitting a line once per
+        // second (assuming ~60 fps). Also reports whether `imu` is attached.
+        if frameCount % 60 == 1 {
+            print("[draw] frame=\(frameCount) imu=\(imu != nil ? "set" : "nil") ref=\(referenceQuaternion != nil ? "captured" : "nil")")
+        }
+        var headRotation = matrix_identity_float4x4
 
-        _ = inFlightSemaphore.wait(timeout: DispatchTime.distantFuture)
-        
-        if let commandBuffer = commandQueue.makeCommandBuffer() {
-            let semaphore = inFlightSemaphore
-            commandBuffer.addCompletedHandler { (_ commandBuffer)-> Swift.Void in
-                semaphore.signal()
+        if let raw = imu?.latestQuaternion() {
+            // POC 3C — extrapolate the quaternion forward by predictionAheadMs
+            // using the latest angular velocity. The FFI returns ω in the
+            // ar-drivers' Y-up body frame (gx=pitch, gy=yaw, gz=roll), while
+            // the quaternion is in NED. The Rust FusionPipeline applies an
+            // `NzPxNy` axis_swap on gyro before handing it to the AHRS
+            // (xreal_imu.h:30-32): (x, y, z) → (-z, x, -y). Apply the same
+            // swap here so Δq and raw share a frame.
+            let dt = predictionAheadMs / 1000.0
+            let predicted: simd_quatf
+            if let omegaBody = imu?.latestAngularVelocity() {
+                let omegaNED = SIMD3<Float>(-omegaBody.z, omegaBody.x, -omegaBody.y)
+                let omegaMag = simd_length(omegaNED)
+                let deltaQ: simd_quatf
+                if omegaMag > 1e-6 {
+                    deltaQ = simd_quatf(angle: omegaMag * dt, axis: omegaNED / omegaMag)
+                } else {
+                    deltaQ = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+                }
+                predicted = raw * deltaQ
+            } else {
+                predicted = raw
             }
-            
-            self.updateDynamicBufferState()
-            
-            self.updateGameState()
-            
-            /// Delay getting the currentRenderPassDescriptor until we absolutely need it to avoid
-            ///   holding onto the drawable and blocking the display pipeline any longer than necessary
-            let renderPassDescriptor = view.currentRenderPassDescriptor
-            
-            if let renderPassDescriptor = renderPassDescriptor {
-                
-                /// Final pass rendering code here
-                if let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
-                    renderEncoder.label = "Primary Render Encoder"
-                    
-                    renderEncoder.pushDebugGroup("Draw Box")
-                    
-                    renderEncoder.setCullMode(.back)
-                    
-                    renderEncoder.setFrontFacing(.counterClockwise)
-                    
-                    renderEncoder.setRenderPipelineState(pipelineState)
-                    
-                    renderEncoder.setDepthStencilState(depthState)
-                    
-                    renderEncoder.setVertexBuffer(dynamicUniformBuffer, offset:uniformBufferOffset, index: BufferIndex.uniforms.rawValue)
-                    renderEncoder.setFragmentBuffer(dynamicUniformBuffer, offset:uniformBufferOffset, index: BufferIndex.uniforms.rawValue)
-                    
-                    for (index, element) in mesh.vertexDescriptor.layouts.enumerated() {
-                        guard let layout = element as? MDLVertexBufferLayout else {
-                            return
-                        }
-                        
-                        if layout.stride != 0 {
-                            let buffer = mesh.vertexBuffers[index]
-                            renderEncoder.setVertexBuffer(buffer.buffer, offset:buffer.offset, index: index)
-                        }
+
+            if frameCount - lastSampleFrame >= stabilitySampleStride {
+                lastSampleFrame = frameCount
+
+                if calibrationStartTime == nil {
+                    calibrationStartTime = CFAbsoluteTimeGetCurrent()
+                    print("Calibrating — waiting for AHRS to stabilize…")
+                }
+
+                stabilityBuffer.append(predicted)
+                if stabilityBuffer.count > stabilityBufferCapacity {
+                    stabilityBuffer.removeFirst()
+                }
+
+                let wantsCapture = (referenceQuaternion == nil) || pendingRecenter
+                if wantsCapture && stabilityBuffer.count == stabilityBufferCapacity {
+                    let spread = maxPairwiseAxisAngle(stabilityBuffer)
+                    // Log progress every 20 stride-samples (~2 s at 10 Hz)
+                    // while waiting so the user gets feedback on how stable
+                    // their pose currently is. Threshold is 2°.
+                    if lastSampleFrame % (stabilitySampleStride * 20) < stabilitySampleStride {
+                        print(String(format: "[stability] spread=%.2f° (need <%.2f°)",
+                                     spread * 180.0 / .pi,
+                                     stabilityAngleThreshold * 180.0 / .pi))
                     }
-                    
-                    renderEncoder.setFragmentTexture(colorMap, index: TextureIndex.color.rawValue)
-                    
-                    for submesh in mesh.submeshes {
-                        renderEncoder.drawIndexedPrimitives(type: submesh.primitiveType,
-                                                            indexCount: submesh.indexCount,
-                                                            indexType: submesh.indexType,
-                                                            indexBuffer: submesh.indexBuffer.buffer,
-                                                            indexBufferOffset: submesh.indexBuffer.offset)
-                        
-                    }
-                    
-                    renderEncoder.popDebugGroup()
-                    
-                    renderEncoder.endEncoding()
-                    
-                    if let drawable = view.currentDrawable {
-                        commandBuffer.present(drawable)
+                    if spread < stabilityAngleThreshold {
+                        let isFirstCapture = (referenceQuaternion == nil)
+                        referenceQuaternion = predicted
+                        pendingRecenter = false
+                        let elapsed = CFAbsoluteTimeGetCurrent() - (calibrationStartTime ?? 0)
+                        let label = isFirstCapture ? "Calibration complete" : "Recenter complete"
+                        print(String(format: "%@ after %.1f s — reference captured", label, elapsed))
                     }
                 }
             }
-            
-            commandBuffer.commit()
+
+            if let ref = referenceQuaternion {
+                let relative = predicted * ref.inverse
+                // NED → Metal frame conjugation. The AHRS quaternion's
+                // imaginary components live on (North, East, Down). The
+                // renderer's camera frame is Metal: (+X right, +Y up,
+                // +Z out-of-screen). Without this conjugation the rotation
+                // axes are cyclically permuted (pitch→yaw, yaw→roll,
+                // roll→pitch). Derivation: see POC3B_RENDERER_FIX_NOTES.md.
+                let nedToMetalQuat = simd_quatf(ix: 0.5, iy: 0.5, iz: -0.5, r: 0.5)
+                let renderRot = nedToMetalQuat * relative * nedToMetalQuat.inverse
+                headRotation = float4x4(renderRot)
+            }
         }
+
+        let invRotation = headRotation.inverse
+        let aspect: Float = 1920.0 / 1080.0
+        let projection = perspectiveMatrix(fovY: verticalFOV, aspect: aspect, near: 0.1, far: 100.0)
+
+        // POC 4D — full billboarding. Position stays world-locked (the user
+        // can still walk/turn and the quad slides through view space as
+        // expected), but the quad's world orientation matches the camera's
+        // rotation, so the head-rotation contribution cancels in view space
+        // and the rectangle stays rectangular at every viewing angle.
+        // Composition matters: T(P) * R_cam (rotate first, then translate)
+        // places a quad that is rotated to face the camera at world point P.
+        let model = translationMatrix(quadWorldPosition) * headRotation
+
+        let leftView  = invRotation * translationMatrix(SIMD3( ipd / 2, 0, 0))
+        let rightView = invRotation * translationMatrix(SIMD3(-ipd / 2, 0, 0))
+
+        let leftMVP  = projection * leftView  * model
+        let rightMVP = projection * rightView * model
+
+        guard let passDesc = view.currentRenderPassDescriptor,
+              let cmdBuf = commandQueue.makeCommandBuffer(),
+              let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else { return }
+
+        let w = view.drawableSize.width
+        let h = view.drawableSize.height
+        let halfW = w / 2.0
+
+        // POC 4B — prefer the live screen-capture texture; fall back to the
+        // POC 4A static test image during the warmup window before the
+        // first SCStream frame arrives, or if Screen Recording permission
+        // was denied. The static texture stays in the project as a
+        // permanent fallback.
+        let fragmentTexture = screenCapture?.latestTexture() ?? texture
+
+        encoder.setRenderPipelineState(pipelineState)
+        encoder.setVertexBuffer(positionBuffer, offset: 0, index: 0)
+        encoder.setVertexBuffer(uvBuffer, offset: 0, index: 2)
+        encoder.setFragmentTexture(fragmentTexture, index: 0)
+        encoder.setFragmentSamplerState(samplerState, index: 0)
+
+        encoder.setViewport(MTLViewport(originX: 0, originY: 0, width: halfW, height: h, znear: 0, zfar: 1))
+        var mvp = leftMVP
+        encoder.setVertexBytes(&mvp, length: MemoryLayout<float4x4>.stride, index: 1)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+
+        encoder.setViewport(MTLViewport(originX: halfW, originY: 0, width: halfW, height: h, znear: 0, zfar: 1))
+        mvp = rightMVP
+        encoder.setVertexBytes(&mvp, length: MemoryLayout<float4x4>.stride, index: 1)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+
+        encoder.endEncoding()
+
+        if let drawable = view.currentDrawable {
+            cmdBuf.present(drawable)
+        }
+        cmdBuf.commit()
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        /// Respond to drawable size or orientation changes here
-
-        let aspect = Float(size.width) / Float(size.height)
-        projectionMatrix = matrix_perspective_right_hand(fovyRadians: radians_from_degrees(65), aspectRatio:aspect, nearZ: 0.1, farZ: 100.0)
+        print("Drawable size: \(Int(size.width))x\(Int(size.height))")
     }
-}
-
-// Generic matrix math utility functions
-func matrix4x4_rotation(radians: Float, axis: SIMD3<Float>) -> matrix_float4x4 {
-    let unitAxis = normalize(axis)
-    let ct = cosf(radians)
-    let st = sinf(radians)
-    let ci = 1 - ct
-    let x = unitAxis.x, y = unitAxis.y, z = unitAxis.z
-    return matrix_float4x4.init(columns:(vector_float4(    ct + x * x * ci, y * x * ci + z * st, z * x * ci - y * st, 0),
-                                         vector_float4(x * y * ci - z * st,     ct + y * y * ci, z * y * ci + x * st, 0),
-                                         vector_float4(x * z * ci + y * st, y * z * ci - x * st,     ct + z * z * ci, 0),
-                                         vector_float4(                  0,                   0,                   0, 1)))
-}
-
-func matrix4x4_translation(_ translationX: Float, _ translationY: Float, _ translationZ: Float) -> matrix_float4x4 {
-    return matrix_float4x4.init(columns:(vector_float4(1, 0, 0, 0),
-                                         vector_float4(0, 1, 0, 0),
-                                         vector_float4(0, 0, 1, 0),
-                                         vector_float4(translationX, translationY, translationZ, 1)))
-}
-
-func matrix_perspective_right_hand(fovyRadians fovy: Float, aspectRatio: Float, nearZ: Float, farZ: Float) -> matrix_float4x4 {
-    let ys = 1 / tanf(fovy * 0.5)
-    let xs = ys / aspectRatio
-    let zs = farZ / (nearZ - farZ)
-    return matrix_float4x4.init(columns:(vector_float4(xs,  0, 0,   0),
-                                         vector_float4( 0, ys, 0,   0),
-                                         vector_float4( 0,  0, zs, -1),
-                                         vector_float4( 0,  0, zs * nearZ, 0)))
-}
-
-func radians_from_degrees(_ degrees: Float) -> Float {
-    return (degrees / 180) * .pi
 }
