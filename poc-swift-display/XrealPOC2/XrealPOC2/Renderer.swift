@@ -38,6 +38,31 @@ class Renderer: NSObject, MTKViewDelegate {
     private var quadWorldPosition = SIMD3<Float>(0, 0, -2)
     private let minQuadZ: Float = -0.3  // closest allowed (negative = in front of camera)
 
+    // POC 4E — uniform aspect-preserving scale applied via a scale matrix
+    // in the model. The vertex buffer keeps the original 0.8 m × 0.45 m
+    // (16:9) geometry; multiplying by S(s) grows/shrinks the quad around
+    // its local origin without disturbing the world-space anchor in
+    // `quadWorldPosition`. Bounds chosen for the wear-test design space:
+    // 0.25× ≈ 0.2 m wide (smallest still-readable size), 10.0× = 8 m wide
+    // (a "fills your FoV" giant monitor).
+    private var quadScale: Float = 1.0
+    private let minQuadScale: Float = 0.25
+    private let maxQuadScale: Float = 10.0
+    private let baseQuadWidth: Float = 0.8
+    private let baseQuadHeight: Float = 0.45
+
+    // POC 4E — billboard mode. `.full` is the POC 4D behavior
+    // (model = T(P) * R_cam): the quad always faces the eye, including
+    // rolling and tilting with the head. `.yawOnly` projects R_cam onto
+    // the world-vertical axis (model = T(P) * R_yaw(R_cam)): the quad
+    // rotates around world-Y to face the viewer horizontally, but stays
+    // upright under pitch and roll — the "wall-mounted monitor" feel.
+    // Default is `.yawOnly` per the POC 4E wear-test: the user strongly
+    // preferred the wall-mounted feel for monitor-style use; `B` toggles
+    // to `.full` for comparison.
+    enum BillboardMode { case full, yawOnly }
+    var billboardMode: BillboardMode = .yawOnly
+
     // POC 3C — motion prediction. End-to-end latency from IMU sample to
     // pixels on the OLEDs is roughly: ~1 ms IMU/Rust pipeline + ~1 ms
     // Swift poll + ~16.7 ms render+present at 60 Hz + ~3 ms OLED pixel
@@ -198,6 +223,28 @@ class Renderer: NSObject, MTKViewDelegate {
                      quadWorldPosition.x, quadWorldPosition.y, quadWorldPosition.z))
     }
 
+    func adjustQuadScale(by multiplier: Float) {
+        let target = quadScale * multiplier
+        let clamped = max(minQuadScale, min(maxQuadScale, target))
+        let atBound = (clamped != target)
+        quadScale = clamped
+        let w = baseQuadWidth * quadScale
+        let h = baseQuadHeight * quadScale
+        print(String(format: "Quad scale: %.2fx (%.2f m × %.2f m)%@",
+                     quadScale, w, h, atBound ? " [at bound]" : ""))
+    }
+
+    func toggleBillboardMode() {
+        switch billboardMode {
+        case .full:
+            billboardMode = .yawOnly
+            print("Billboard mode: YAW-ONLY (upright under pitch/roll)")
+        case .yawOnly:
+            billboardMode = .full
+            print("Billboard mode: FULL (faces eye on all axes)")
+        }
+    }
+
     // MARK: - Matrix helpers
 
     private func perspectiveMatrix(fovY: Float, aspect: Float, near: Float, far: Float) -> float4x4 {
@@ -218,6 +265,15 @@ class Renderer: NSObject, MTKViewDelegate {
             SIMD4(0, 1, 0, 0),
             SIMD4(0, 0, 1, 0),
             SIMD4(t.x, t.y, t.z, 1)
+        ))
+    }
+
+    private func uniformScaleMatrix(_ s: Float) -> float4x4 {
+        return float4x4(columns: (
+            SIMD4(s, 0, 0, 0),
+            SIMD4(0, s, 0, 0),
+            SIMD4(0, 0, s, 0),
+            SIMD4(0, 0, 0, 1)
         ))
     }
 
@@ -246,6 +302,10 @@ class Renderer: NSObject, MTKViewDelegate {
             print("[draw] frame=\(frameCount) imu=\(imu != nil ? "set" : "nil") ref=\(referenceQuaternion != nil ? "captured" : "nil")")
         }
         var headRotation = matrix_identity_float4x4
+        // POC 4E — separate matrix for the quad's billboard orientation.
+        // The view always uses the full head rotation so the world looks
+        // right; only the model branches between full and yaw-only.
+        var billboardRotation = matrix_identity_float4x4
 
         if let raw = imu?.latestQuaternion() {
             // POC 3C — extrapolate the quaternion forward by predictionAheadMs
@@ -317,6 +377,26 @@ class Renderer: NSObject, MTKViewDelegate {
                 let nedToMetalQuat = simd_quatf(ix: 0.5, iy: 0.5, iz: -0.5, r: 0.5)
                 let renderRot = nedToMetalQuat * relative * nedToMetalQuat.inverse
                 headRotation = float4x4(renderRot)
+
+                // POC 4E — compute the billboard rotation per mode. For
+                // .yawOnly, project renderRot onto world-Y by extracting
+                // the yaw angle directly from the quaternion components,
+                // then rebuild a pure Y-axis rotation. Working at the
+                // quaternion level (not the matrix) avoids ambiguity from
+                // matrix Euler decomposition.
+                switch billboardMode {
+                case .full:
+                    billboardRotation = headRotation
+                case .yawOnly:
+                    let qw = renderRot.real
+                    let qx = renderRot.imag.x
+                    let qy = renderRot.imag.y
+                    let qz = renderRot.imag.z
+                    let yaw = atan2(2 * (qw * qy + qx * qz),
+                                    1 - 2 * (qy * qy + qx * qx))
+                    let yawQuat = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+                    billboardRotation = float4x4(yawQuat)
+                }
             }
         }
 
@@ -324,14 +404,15 @@ class Renderer: NSObject, MTKViewDelegate {
         let aspect: Float = 1920.0 / 1080.0
         let projection = perspectiveMatrix(fovY: verticalFOV, aspect: aspect, near: 0.1, far: 100.0)
 
-        // POC 4D — full billboarding. Position stays world-locked (the user
-        // can still walk/turn and the quad slides through view space as
-        // expected), but the quad's world orientation matches the camera's
-        // rotation, so the head-rotation contribution cancels in view space
-        // and the rectangle stays rectangular at every viewing angle.
-        // Composition matters: T(P) * R_cam (rotate first, then translate)
-        // places a quad that is rotated to face the camera at world point P.
-        let model = translationMatrix(quadWorldPosition) * headRotation
+        // POC 4D / 4E — billboarded, scaled model matrix. Composition:
+        //   T(P) * R_billboard * S(scale)
+        // The scale is applied first (in local space), so the quad grows
+        // and shrinks around its center; R_billboard then rotates the
+        // already-sized quad to face the camera (full or yaw-only depending
+        // on mode); finally T(P) places it at its world anchor. Uniform
+        // scale commutes with rotation, so the order S↔R is free — placing
+        // S innermost keeps the geometry interpretation cleanest.
+        let model = translationMatrix(quadWorldPosition) * billboardRotation * uniformScaleMatrix(quadScale)
 
         let leftView  = invRotation * translationMatrix(SIMD3( ipd / 2, 0, 0))
         let rightView = invRotation * translationMatrix(SIMD3(-ipd / 2, 0, 0))

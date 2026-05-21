@@ -86,6 +86,15 @@ class GameViewController: NSViewController {
         case 47:       // . — move quad 10 cm closer
             renderer.adjustQuadPosition(by: SIMD3(0, 0, 0.10))
             return nil
+        case 24:       // = — scale quad up (1.1×, aspect-preserving)
+            renderer.adjustQuadScale(by: 1.1)
+            return nil
+        case 27:       // - — scale quad down (0.9×, aspect-preserving)
+            renderer.adjustQuadScale(by: 0.9)
+            return nil
+        case 11:       // B — toggle full vs yaw-only billboard
+            renderer.toggleBillboardMode()
+            return nil
         case 53:       // Escape — quit
             NSApp.terminate(nil)
             return nil
