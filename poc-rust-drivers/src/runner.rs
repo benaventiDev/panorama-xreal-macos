@@ -1,10 +1,23 @@
-use ar_drivers::{ARGlasses, Error as ArError, GlassesEvent, any_glasses};
+use ar_drivers::{ARGlasses, DisplayMode, Error as ArError, GlassesEvent, any_glasses};
 use nalgebra::{UnitQuaternion, Vector3};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::fusion::{FusionPipeline, MagMode};
+
+/// Commands the FFI sends to the IMU thread. The thread owns the glasses
+/// handle (it's moved into `read_event`'s `&mut self`), so any operation
+/// that needs to touch the MCU command channel — like `set_display_mode` —
+/// has to be funneled through here instead of taking a lock on a shared
+/// handle (the thread would hold it during the blocking read).
+enum Command {
+    SetDisplayMode {
+        mode: DisplayMode,
+        reply: Sender<Result<(), String>>,
+    },
+}
 
 /// Errors `Runner::start` can produce. Kept small and explicit so the C API
 /// can map cleanly to integer status codes without losing the "no device"
@@ -37,6 +50,7 @@ pub struct Runner {
     stop: Arc<AtomicBool>,
     snapshot: Arc<Mutex<Snapshot>>,
     handle: Option<JoinHandle<()>>,
+    command_tx: Sender<Command>,
 }
 
 impl Runner {
@@ -51,19 +65,38 @@ impl Runner {
         let glasses = any_glasses()?;
         let stop = Arc::new(AtomicBool::new(false));
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let (command_tx, command_rx) = mpsc::channel::<Command>();
 
         let thread_stop = Arc::clone(&stop);
         let thread_snapshot = Arc::clone(&snapshot);
         let handle = thread::Builder::new()
             .name("xreal-imu".into())
-            .spawn(move || run_loop(glasses, mag_mode, thread_stop, thread_snapshot))
+            .spawn(move || run_loop(glasses, mag_mode, thread_stop, thread_snapshot, command_rx))
             .map_err(|e| RunnerError::Other(format!("spawn imu thread: {e}")))?;
 
         Ok(Self {
             stop,
             snapshot,
             handle: Some(handle),
+            command_tx,
         })
+    }
+
+    /// Send a `set_display_mode` to the IMU thread and block until it has
+    /// been executed on the glasses. Latency is bounded by the worst-case
+    /// `read_event` block (~250 ms) since the command is drained between
+    /// reads.
+    pub fn set_display_mode(&self, mode: DisplayMode) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.command_tx
+            .send(Command::SetDisplayMode {
+                mode,
+                reply: reply_tx,
+            })
+            .map_err(|e| format!("imu thread gone: {e}"))?;
+        reply_rx
+            .recv()
+            .map_err(|e| format!("no reply from imu thread: {e}"))?
     }
 
     /// Snapshot of the most recent fused orientation. `None` until the first
@@ -100,11 +133,20 @@ fn run_loop(
     mag_mode: MagMode,
     stop: Arc<AtomicBool>,
     snapshot: Arc<Mutex<Snapshot>>,
+    command_rx: Receiver<Command>,
 ) {
     let mut pipeline = FusionPipeline::new(mag_mode);
     let mut last_raw_mag: Option<[f32; 3]> = None;
 
     while !stop.load(Ordering::Acquire) {
+        while let Ok(cmd) = command_rx.try_recv() {
+            match cmd {
+                Command::SetDisplayMode { mode, reply } => {
+                    let result = glasses.set_display_mode(mode).map_err(|e| e.to_string());
+                    let _ = reply.send(result);
+                }
+            }
+        }
         match glasses.read_event() {
             Ok(GlassesEvent::AccGyro {
                 accelerometer,

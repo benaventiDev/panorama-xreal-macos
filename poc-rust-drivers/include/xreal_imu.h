@@ -164,6 +164,14 @@ int xreal_get_orientation(float *out);
  * pointer, -4 if no samples received yet. */
 int xreal_get_angular_velocity(float *out);
 
+/* Set the glasses' display mode over the MCU control channel.
+ *   mode = 0 → 2D    (1920x1080)
+ *   mode = 1 → SBS 3D (3840x1080)
+ * Returns 0 on success, -1 if not initialised, -3 on unknown mode,
+ * hardware error, or panic. The call blocks until the IMU thread has
+ * issued the command (worst case ~250 ms, the IMU read timeout). */
+int xreal_set_display_mode(int mode);
+
 /* Stop the IMU thread and close the glasses. Idempotent; always returns
  * 0 except on internal panic (-3). */
 int xreal_shutdown(void);

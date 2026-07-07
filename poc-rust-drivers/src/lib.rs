@@ -13,6 +13,8 @@ use std::os::raw::c_int;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 
+use ar_drivers::DisplayMode;
+
 use crate::fusion::MagMode;
 use crate::runner::{Runner, RunnerError};
 
@@ -123,6 +125,40 @@ pub extern "C" fn xreal_get_angular_velocity(out: *mut f32) -> c_int {
             *out.add(2) = v.z;
         }
         0
+    }))
+    .unwrap_or(-3)
+}
+
+/// Set the glasses' display mode over the MCU control channel.
+///
+/// `mode`:
+///    0 → 2D    (1920x1080, DisplayMode::SameOnBoth)
+///    1 → SBS 3D (3840x1080, DisplayMode::Stereo)
+///
+/// Returns:
+///   0  on success.
+///  -1  if not initialized.
+///  -3  for any other error (unknown mode, hardware error, or panic).
+#[unsafe(no_mangle)]
+pub extern "C" fn xreal_set_display_mode(mode: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let display_mode = match mode {
+            0 => DisplayMode::SameOnBoth,
+            1 => DisplayMode::Stereo,
+            _ => return -3,
+        };
+        let guard = lock_runner();
+        let runner = match guard.as_ref() {
+            Some(r) => r,
+            None => return -1,
+        };
+        match runner.set_display_mode(display_mode) {
+            Ok(()) => 0,
+            Err(msg) => {
+                eprintln!("[xreal-imu] set_display_mode failed: {msg}");
+                -3
+            }
+        }
     }))
     .unwrap_or(-3)
 }
