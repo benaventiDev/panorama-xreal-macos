@@ -75,6 +75,11 @@ func fix1Log(_ message: String) {
     pocEmit(String(format: "FIX1[t=%7.3fs] %@", dt, message))
 }
 
+func av6Log(_ tag: String, _ message: String) {
+    let dt = CFAbsoluteTimeGetCurrent() - pocLogStart
+    pocEmit(String(format: "AV6[t=%7.3fs][%@] %@", dt, tag, message))
+}
+
 /// Render CGDisplayChangeSummaryFlags as a pipe-separated string so the
 /// console makes it obvious which kind of event fired (.addFlag is the
 /// one we care most about — that's a fresh plug-in).
