@@ -165,7 +165,7 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         // Heartbeat at roughly 1 Hz so the console shows liveness without
         // spamming. Assumes ~60 fps capture; the print is cheap.
         if count % 60 == 1 {
-            print("[capture] frame=\(count) size=\(width)x\(height)")
+            pocPrint("[capture] frame=\(count) size=\(width)x\(height)")
         }
     }
 

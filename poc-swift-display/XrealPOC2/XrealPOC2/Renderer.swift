@@ -299,7 +299,7 @@ class Renderer: NSObject, MTKViewDelegate {
         // Diagnostic: prove draw(in:) is running by emitting a line once per
         // second (assuming ~60 fps). Also reports whether `imu` is attached.
         if frameCount % 60 == 1 {
-            print("[draw] frame=\(frameCount) imu=\(imu != nil ? "set" : "nil") ref=\(referenceQuaternion != nil ? "captured" : "nil")")
+            pocPrint("[draw] frame=\(frameCount) imu=\(imu != nil ? "set" : "nil") ref=\(referenceQuaternion != nil ? "captured" : "nil")")
         }
         var headRotation = matrix_identity_float4x4
         // POC 4E — separate matrix for the quad's billboard orientation.
@@ -351,9 +351,9 @@ class Renderer: NSObject, MTKViewDelegate {
                     // while waiting so the user gets feedback on how stable
                     // their pose currently is. Threshold is 2°.
                     if lastSampleFrame % (stabilitySampleStride * 20) < stabilitySampleStride {
-                        print(String(format: "[stability] spread=%.2f° (need <%.2f°)",
-                                     spread * 180.0 / .pi,
-                                     stabilityAngleThreshold * 180.0 / .pi))
+                        pocPrint(String(format: "[stability] spread=%.2f° (need <%.2f°)",
+                                        spread * 180.0 / .pi,
+                                        stabilityAngleThreshold * 180.0 / .pi))
                     }
                     if spread < stabilityAngleThreshold {
                         let isFirstCapture = (referenceQuaternion == nil)

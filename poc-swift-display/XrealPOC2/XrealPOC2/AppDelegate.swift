@@ -5,14 +5,74 @@
 
 import Cocoa
 import CoreGraphics
+import IOKit
 import simd
 
-// All POC4F log lines route through this so we can see ordering and timing
-// when the user wears the lenses and reproduces the issue.
-private let pocLogStart = CFAbsoluteTimeGetCurrent()
+// All POC log lines route through pocLog so we can see ordering and timing
+// when the user wears the lenses and reproduces the issue. POC 4F's
+// "POC4F[t=...]" prefix is preserved for the pieces of the state machine
+// that survive into POC 4H (IMU init/retry, SBS engage). POC 4H-specific
+// lines use poc4hLog with a tag (capture / capture-fail / reconfig / mode /
+// enum / attach / timing) so they're easy to filter out from the noisy
+// per-frame [draw]/[capture] logs.
+let pocLogStart = CFAbsoluteTimeGetCurrent()
+
+// Mirror every POC log line to /tmp/XrealPOC2.log (truncated at each
+// launch) so the log can be read from outside Xcode — the wear-test
+// assistant tails this file instead of asking the user to paste the
+// Xcode console. Writes are serialized with a lock (pocLog is called
+// from background queues too).
+private let pocLogFileLock = NSLock()
+private let pocLogFileHandle: FileHandle? = {
+    let path = "/tmp/XrealPOC2.log"
+    FileManager.default.createFile(atPath: path, contents: nil)
+    return FileHandle(forWritingAtPath: path)
+}()
+
+// FIX-1 hang fix (observed 2026-07-06): with Xcode's log redirection,
+// stdout is a pipe — when Xcode stops draining it during a display
+// transition, an unbuffered print() blocks forever and froze the main
+// thread mid-reconfig (sampled: __write_nocancel under LogRedirectWrite,
+// 3+ minutes). Print on a serial background queue so a stalled console
+// can only delay console output, never the app. The file write stays
+// synchronous so /tmp/XrealPOC2.log is always current, even at a crash.
+private let pocLogStdoutQueue = DispatchQueue(label: "poc.log.stdout", qos: .utility)
+
+private func pocEmit(_ line: String) {
+    if let handle = pocLogFileHandle,
+       let data = (line + "\n").data(using: .utf8) {
+        pocLogFileLock.lock()
+        handle.write(data)
+        pocLogFileLock.unlock()
+    }
+    pocLogStdoutQueue.async {
+        print(line)
+    }
+}
+
+/// Async stdout-only print for periodic heartbeat logs ([draw], [capture],
+/// pollIMU, [stability]) that don't belong in /tmp/XrealPOC2.log. Same
+/// rationale as pocEmit: a synchronous print can block its thread when
+/// Xcode's console pipe stops draining.
+func pocPrint(_ line: String) {
+    pocLogStdoutQueue.async {
+        print(line)
+    }
+}
+
 func pocLog(_ message: String) {
     let dt = CFAbsoluteTimeGetCurrent() - pocLogStart
-    print(String(format: "POC4F[t=%7.3fs] %@", dt, message))
+    pocEmit(String(format: "POC4F[t=%7.3fs] %@", dt, message))
+}
+
+func poc4hLog(_ tag: String, _ message: String) {
+    let dt = CFAbsoluteTimeGetCurrent() - pocLogStart
+    pocEmit(String(format: "POC4H[t=%7.3fs][%@] %@", dt, tag, message))
+}
+
+func fix1Log(_ message: String) {
+    let dt = CFAbsoluteTimeGetCurrent() - pocLogStart
+    pocEmit(String(format: "FIX1[t=%7.3fs] %@", dt, message))
 }
 
 /// Render CGDisplayChangeSummaryFlags as a pipe-separated string so the
@@ -42,16 +102,23 @@ private func displayReconfigCallback(
     flags: CGDisplayChangeSummaryFlags,
     userInfo: UnsafeMutableRawPointer?
 ) {
-    // The callback fires several times per reconfig event (one per change
-    // flag). Funnel all of them through a single handler that re-scans
-    // NSScreen.screens; debouncing happens implicitly because the handler
-    // is idempotent.
-    pocLog("reconfig callback: display=\(display) flags=[\(describeFlags(flags))]")
+    poc4hLog("reconfig", "callback display=\(display) flags=[\(describeFlags(flags))]")
     DispatchQueue.main.async {
         (NSApp.delegate as? AppDelegate)?.handleDisplayReconfiguration(
             display: display, flags: flags
         )
     }
+}
+
+/// Borderless NSWindows are not key-eligible by default, which would block
+/// GameViewController's keyDown monitor (Esc, =/-, B, [/], arrows, R) from
+/// receiving events once we install it on the captured display. Subclassing
+/// to override canBecomeKey/canBecomeMain is the documented SDL2 pattern
+/// for exclusive-capture render windows (see SDL_cocoawindow.m and POC 4H
+/// verification §8.4).
+final class KeyableBorderlessWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 }
 
 @main
@@ -62,10 +129,33 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var startTime: CFAbsoluteTime = 0
     private var screenCapture: ScreenCapture?
 
-    // True once we've successfully moved the renderer window onto the
-    // glasses display. Prevents repeated re-positioning on every flag
-    // the reconfig callback emits.
-    private var attachedToGlassesScreen = false
+    // POC 4H — the CGDirectDisplayID we currently hold exclusively, if any.
+    // Set after a successful CGDisplayCaptureWithOptions; nil after release
+    // (disconnect or termination). Used as the lifecycle latch and as the
+    // argument to CGDisplayRelease on teardown.
+    private var capturedDisplayID: CGDirectDisplayID?
+
+    // POC 4H — the borderless window we built on the captured display. Owns
+    // the GameViewController for the duration of capture. The storyboard's
+    // original titled window is orderOut'd at launch and never re-shown;
+    // its contentViewController gets re-parented onto this window once
+    // capture succeeds.
+    private var captureWindow: KeyableBorderlessWindow?
+
+    // The GameViewController migrates between windows during the app's
+    // lifecycle (storyboard window at launch → captureWindow after capture
+    // → back on disconnect), so any code that needs it must search all
+    // windows instead of guessing NSApp.windows.first — that guess is what
+    // left the IMU unwired when capture won the race against IMU init
+    // (audit bug C1, reproduced 2026-07-01).
+    private var currentGameViewController: GameViewController? {
+        for window in NSApp.windows {
+            if let vc = window.contentViewController as? GameViewController {
+                return vc
+            }
+        }
+        return nil
+    }
 
     // True while a background IMU-init attempt is in flight. The reconfig
     // callback fires many events per plug-in; we serialize attempts so we
@@ -95,25 +185,43 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         setbuf(stdout, nil)
         pocLog("applicationDidFinishLaunching")
 
-        // Window has to exist before anything else (the storyboard already
-        // created it). We may or may not be able to find the glasses
-        // display yet — see attachToGlassesDisplayIfAvailable().
-        configureWindow(on: NSScreen.main ?? NSScreen.screens[0])
+        // FIX-1 Step 1 — baseline fingerprint of every display at launch,
+        // before any guardian/attach activity touches the arrangement.
+        logDisplayInventory(context: "launch")
 
-        // POC 4D — hide the macOS menu bar while this app is foregrounded.
-        // Otherwise the menu strip is visible across the top of the glasses
-        // display and bleeds into the AR view. `.hideMenuBar` requires
-        // `.hideDock` to be set in the same options set — passing it alone
-        // throws NSInvalidArgumentException. Both bars return automatically
-        // when the app loses focus or quits.
+        // POC 4H D1 defense: ensure a crash or ungraceful exit can't leave
+        // a display stuck in our capture. Quartz already auto-releases on
+        // normal process exit, but registering this is cheap insurance.
+        atexit {
+            CGReleaseAllDisplays()
+        }
+
+        // Hide the macOS menu bar and Dock while this app is foregrounded.
+        // `.hideMenuBar` requires `.hideDock` to be set in the same options
+        // set — passing it alone throws NSInvalidArgumentException. Both
+        // bars return automatically when the app loses focus or quits.
         NSApplication.shared.presentationOptions = [.hideMenuBar, .hideDock]
+
+        // Hide the storyboard's default titled window immediately. POC 4H
+        // builds its own KeyableBorderlessWindow on the captured display
+        // after capture succeeds, and the GameViewController gets
+        // re-hosted on that window. Leaving the storyboard window visible
+        // would flash a 480×270 titled window on the main display for the
+        // ~1–2 s between launch and capture.
+        if let storyboardWindow = NSApp.windows.first {
+            // Touch the contentView so viewDidLoad on GameViewController
+            // fires (the Renderer + MTKView need to be alive before
+            // attach() tries to wire SCKit into them).
+            _ = storyboardWindow.contentView
+            storyboardWindow.orderOut(nil)
+        }
 
         // Kick off the first IMU init attempt. If the glasses are already
         // plugged in this will succeed immediately; if they're not, the
         // display reconfig callback will retry on the next add event.
         tryInitializeIMU()
 
-        if let vc = NSApp.windows.first?.contentViewController as? GameViewController {
+        if let vc = currentGameViewController {
             startScreenCapture(renderer: vc.renderer)
         }
 
@@ -123,7 +231,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // covers the case where the glasses were already in SBS at launch.
         CGDisplayRegisterReconfigurationCallback(displayReconfigCallback, nil)
         pocLog("registered display reconfig callback")
-        attachToGlassesDisplayIfAvailable()
+        attachToGlasses()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        releaseCapturedDisplayIfNeeded(reason: "applicationWillTerminate")
     }
 
     // MARK: - Screen capture (POC 4B)
@@ -155,8 +267,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // POC 4H — must be false. The storyboard window is orderOut'd in
+    // applicationDidFinishLaunching, so AppKit immediately sees "last
+    // window closed" and would terminate the app ~40ms after launch,
+    // before the IMU init / SBS engage / capture flow ever runs
+    // (verified empirically 2026-07-01). Quit still works: Esc calls
+    // NSApp.terminate directly in GameViewController.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        return true
+        return false
     }
 
     // MARK: - IMU lifecycle (POC 3A / 4F)
@@ -166,9 +284,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// because xreal_init opened their HID handle, so it's safe to send
     /// the MCU command without first identifying which CG display ID
     /// they correspond to. The resulting EDID change triggers a reconfig
-    /// callback, after which `attach` can find the 3840×1080 NSScreen and
-    /// move the window. On failure, schedule a delayed retry — the HID
-    /// side can lag the display side by a few hundred ms on plug-in.
+    /// callback, after which `attachToGlasses()` can find the 3840×1080
+    /// display, capture it, and bring up the borderless window. On
+    /// failure, schedule a delayed retry — the HID side can lag the
+    /// display side by a few hundred ms on plug-in.
     private func tryInitializeIMU() {
         guard imu == nil else {
             pocLog("tryInit: skipped (imu already initialized)")
@@ -202,7 +321,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.imu = newIMU
                 self.startTime = CFAbsoluteTimeGetCurrent()
                 self.startIMUPolling()
-                if let vc = NSApp.windows.first?.contentViewController as? GameViewController {
+                if let vc = self.currentGameViewController {
                     vc.renderer?.imu = newIMU
                     pocLog("tryInit: published IMU on main, wired into renderer")
                 } else {
@@ -216,7 +335,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.engageSBSIfReady()
                 // Also re-run attach in case glasses are already in SBS
                 // (e.g. saved state from prior session).
-                self.attachToGlassesDisplayIfAvailable()
+                self.attachToGlasses()
             }
         }
     }
@@ -289,7 +408,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         imuRetryCount = 0
         // Drop the renderer's reference too so it doesn't hold the old IMU
         // alive through its weak/strong path and so polling stops cleanly.
-        if let vc = NSApp.windows.first?.contentViewController as? GameViewController {
+        if let vc = currentGameViewController {
             vc.renderer?.imu = nil
         }
     }
@@ -308,33 +427,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if let w = w {
                 line += String(format: " \u{03C9}=[%+.3f, %+.3f, %+.3f]", w.x, w.y, w.z)
             }
-            print(line)
+            pocPrint(line)
         } else {
             // Diagnostic: surface when latestQuaternion() returns nil (rc=-4).
             // Per xreal_imu.h, -4 means "no samples received yet" and should be
             // transient. Persistent nils indicate the IMU thread stalled.
-            print(String(format: "t=%.1fs q=nil (rc=-4 no fresh sample)", t))
+            pocPrint(String(format: "t=%.1fs q=nil (rc=-4 no fresh sample)", t))
         }
     }
 
-    // MARK: - Display detection (Step 2 / POC 4F)
+    // MARK: - Display detection (POC 4F enumeration helpers, retained)
 
     private struct GlassesCGInfo {
         let id: CGDirectDisplayID
         let width: Int
         let height: Int
-        /// 0 if this display is the master (or unmirrored). Otherwise the
-        /// CGDirectDisplayID of the master it's slaved to.
-        let mirrorsDisplay: CGDirectDisplayID
         let isActive: Bool
     }
 
-    /// CG-level enumeration of every online display, including ones that
-    /// are slaved as mirror destinations (and therefore hidden from
-    /// `NSScreen.screens`). This is what `findGlassesScreen()` used to do
-    /// via NSScreen, but POC 4F discovered that when the glasses plug in,
-    /// macOS auto-mirrors them to an existing display — making them
-    /// invisible to NSScreen. The CG list still sees them.
+    /// CG-level enumeration of every online display. Unlike `NSScreen.screens`,
+    /// this includes displays that are slaved as mirror destinations or are
+    /// otherwise hidden from AppKit's screen list — and per POC 4H verification
+    /// §6, `CGDisplayIsActive` is the right liveness check (the older
+    /// per-display capture-state predicate has been deprecated since 10.9).
     private func enumerateCGDisplays() -> [GlassesCGInfo] {
         var count: UInt32 = 0
         var rc = CGGetOnlineDisplayList(0, nil, &count)
@@ -353,155 +468,423 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 id: id,
                 width: CGDisplayPixelsWide(id),
                 height: CGDisplayPixelsHigh(id),
-                mirrorsDisplay: CGDisplayMirrorsDisplay(id),
                 isActive: CGDisplayIsActive(id) != 0
             )
         }
     }
 
-    /// Find any glasses-shaped CG display. SBS mode is 3840×1080; 2D mode
-    /// is 1920×1080. We disambiguate "2D-mode glasses" from "user's other
+    /// Find any glasses-shaped CG display. SBS mode is 3840×1080; 2D mode is
+    /// 1920×1080. We disambiguate "2D-mode glasses" from "user's other
     /// 1920×1080 monitor" by checking whether the display is in the desktop
-    /// arrangement (NSScreen.screens). macOS Sequoia leaves freshly-attached
-    /// wired displays in an "online but not arranged" state until the user
-    /// clicks Extend in the menu bar; the user's normal monitor is already
-    /// arranged. So a 1920×1080 CG display that has no corresponding
-    /// NSScreen is almost certainly the glasses waiting to be activated.
+    /// arrangement (NSScreen.screens). A freshly-attached wired display that
+    /// is not yet arranged is almost certainly the glasses pending SBS.
     private func findGlassesCGDisplay() -> GlassesCGInfo? {
         let displays = enumerateCGDisplays()
         for d in displays {
-            pocLog("CG display id=\(d.id) \(d.width)x\(d.height) mirrorsOf=\(d.mirrorsDisplay) active=\(d.isActive)")
+            pocLog("CG display id=\(d.id) \(d.width)x\(d.height) active=\(d.isActive)")
         }
         let arrangedIDs = Set(NSScreen.screens.compactMap { screen -> CGDirectDisplayID? in
             let key = NSDeviceDescriptionKey("NSScreenNumber")
             return (screen.deviceDescription[key] as? NSNumber)?.uint32Value
         })
-        // Prefer SBS mode (already at the right resolution).
+        // Prefer SBS mode (already at the right resolution — capture-ready).
         if let sbs = displays.first(where: { $0.width == 3840 && $0.height == 1080 }) {
             return sbs
         }
-        // Fallback: any 1920×1080 CG display that's not in the arrangement.
+        // Fallback: any 1920×1080 CG display not in the desktop arrangement
+        // (= glasses still in 2D mode, waiting for SBS engage).
         return displays.first { d in
             d.width == 1920 && d.height == 1080 && !arrangedIDs.contains(d.id)
         }
     }
 
-    /// Pull a CG display into the desktop arrangement by setting its origin
-    /// to the right of all currently-arranged displays. macOS Sequoia
-    /// leaves wired external displays in "online but not arranged" state
-    /// by default — this is what the menu bar "Extend" click does. After
-    /// this completes, the display should appear in `NSScreen.screens`.
-    private func bringGlassesIntoArrangement(_ displayID: CGDirectDisplayID) -> Bool {
-        pocLog("activate: bringing CG display \(displayID) into arrangement")
-        var config: CGDisplayConfigRef?
-        let beginResult = CGBeginDisplayConfiguration(&config)
-        guard beginResult == .success, let cfg = config else {
-            pocLog("activate: CGBeginDisplayConfiguration FAILED rc=\(beginResult.rawValue)")
-            return false
-        }
-        // Drop any mirror state.
-        let mirrorRC = CGConfigureDisplayMirrorOfDisplay(cfg, displayID, kCGNullDirectDisplay)
-        if mirrorRC != .success {
-            pocLog("activate: un-mirror sub-step rc=\(mirrorRC.rawValue) (continuing)")
-        }
-        // Place it to the right of the rightmost arranged display.
-        let rightmostX = Int32(NSScreen.screens.map { Int($0.frame.maxX) }.max() ?? 0)
-        let originRC = CGConfigureDisplayOrigin(cfg, displayID, rightmostX, 0)
-        if originRC != .success {
-            pocLog("activate: CGConfigureDisplayOrigin FAILED rc=\(originRC.rawValue) — cancelling")
-            CGCancelDisplayConfiguration(cfg)
-            return false
-        }
-        let completeRC = CGCompleteDisplayConfiguration(cfg, .permanently)
-        pocLog("activate: CGCompleteDisplayConfiguration rc=\(completeRC.rawValue) (success=0)")
-        return completeRC == .success
+    // MARK: - FIX-1 display-arrangement guardian
+
+    // True while a guardian-submitted configuration change is settling.
+    // CGCompleteDisplayConfiguration fires the reconfig callback for our
+    // own changes; without this flag the guardian would re-enter on its
+    // own events. Cleared on a timer (one transaction emits many events,
+    // so there is no single "last" callback to clear it on), followed by
+    // one attachToGlasses re-check of the settled state.
+    private var guardianInFlight = false
+    private let guardianSettleDelay: TimeInterval = 1.0
+
+    // The glasses' EDID fingerprint, observed stable across replug and the
+    // 2D↔SBS mode switch (FIX1_NOTES, 2026-07-06). Used where resolution
+    // can't identify the glasses — a display slaved as a mirror reports
+    // the mirror master's mode, not its own.
+    private let glassesVendorNumber: UInt32 = 13895
+    private let glassesModelNumber: UInt32 = 12597
+
+    private func isGlassesDisplay(_ id: CGDirectDisplayID) -> Bool {
+        CGDisplayVendorNumber(id) == glassesVendorNumber
+            && CGDisplayModelNumber(id) == glassesModelNumber
     }
 
-    /// Returns the NSScreen with the given CGDirectDisplayID, or nil if
-    /// none of the active NSScreens correspond to it (e.g. because it's
-    /// currently mirrored — mirrored displays don't appear in
-    /// `NSScreen.screens`).
-    private func nsScreen(for cgID: CGDirectDisplayID) -> NSScreen? {
-        let key = NSDeviceDescriptionKey("NSScreenNumber")
-        return NSScreen.screens.first {
-            ($0.deviceDescription[key] as? NSNumber)?.uint32Value == cgID
+    /// The display's factory-default desktop mode (kDisplayModeDefaultFlag
+    /// in the mode's I/O Kit flags), used to restore a real monitor after
+    /// macOS mirrored it to the glasses and left it in the glasses' mode.
+    private func defaultDisplayMode(for id: CGDirectDisplayID) -> CGDisplayMode? {
+        guard let modes = CGDisplayCopyAllDisplayModes(id, nil) as? [CGDisplayMode] else {
+            return nil
+        }
+        return modes.first { $0.ioFlags & UInt32(kDisplayModeDefaultFlag) != 0 }
+    }
+
+    /// Real displays stuck in the glasses' SBS pixel format (3840×1080)
+    /// when that isn't their default mode — the residue of a dissolved
+    /// "monitor mirrors the glasses" set (observed 2026-07-06: breaking
+    /// the mirror does NOT restore the slave's own mode; the Samsung kept
+    /// running at 3840×1080 and showed a squished SBS-looking desktop).
+    /// The pixel-dimension match makes this safe for the LG's scaled
+    /// HiDPI modes (3840×2160 pixels regardless of the point size), and a
+    /// hypothetical native-3840×1080 ultrawide would have it as its
+    /// default mode and be skipped.
+    private func staleMirrorModeDisplays(
+        in displays: [GlassesCGInfo]
+    ) -> [(display: GlassesCGInfo, defaultMode: CGDisplayMode)] {
+        displays.compactMap { d in
+            guard !isGlassesDisplay(d.id),
+                  let current = CGDisplayCopyDisplayMode(d.id),
+                  current.pixelWidth == 3840, current.pixelHeight == 1080,
+                  let def = defaultDisplayMode(for: d.id),
+                  def.ioDisplayModeID != current.ioDisplayModeID
+            else { return nil }
+            return (d, def)
         }
     }
 
-    // MARK: - Auto-attach to glasses display (POC 4F)
+    /// FIX-1 Step 1 — print every online display's identity fingerprint so
+    /// the log shows whether the glasses' UUID/vendor/model stay stable
+    /// across unplug/replug and SBS cycles (the "shifting identity"
+    /// hypothesis for why macOS forgets the arrangement).
+    private func logDisplayInventory(context: String) {
+        var count: UInt32 = 0
+        var rc = CGGetOnlineDisplayList(0, nil, &count)
+        guard rc == .success, count > 0 else { return }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        rc = CGGetOnlineDisplayList(count, &ids, &count)
+        guard rc == .success else { return }
+        for id in ids.prefix(Int(count)) {
+            let uuid: String
+            if let cfUUID = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() {
+                uuid = CFUUIDCreateString(nil, cfUUID) as String
+            } else {
+                uuid = "(nil)"
+            }
+            fix1Log("[inventory:\(context)] id=\(id) uuid=\(uuid) " +
+                "vendor=\(CGDisplayVendorNumber(id)) model=\(CGDisplayModelNumber(id)) " +
+                "serial=\(CGDisplaySerialNumber(id)) " +
+                "\(CGDisplayPixelsWide(id))x\(CGDisplayPixelsHigh(id)) " +
+                "main=\(CGDisplayIsMain(id)) mirrors=\(CGDisplayMirrorsDisplay(id)) " +
+                "active=\(CGDisplayIsActive(id))")
+        }
+    }
 
-    /// State machine driven by app launch, reconfig callbacks, and IMU init
-    /// completion. Each call does at most one step toward the goal of
-    /// "renderer window on a 3840×1080 glasses NSScreen":
+    /// FIX-1 Step 2 — normalize the display arrangement before capture, in
+    /// ONE CGBeginDisplayConfiguration/CGCompleteDisplayConfiguration
+    /// transaction, persisted with `.permanently` so the correction
+    /// overwrites the scrambled per-topology preference macOS keeps
+    /// restoring:
     ///
-    ///   - Glasses not visible to CG at all       → wait.
-    ///   - Glasses CG display not in arrangement  → activate via CGConfigure.
-    ///   - Glasses in arrangement at 1920×1080    → engage SBS via FFI.
-    ///   - Glasses in arrangement at 3840×1080    → move window. Done.
+    ///  1. Dissolve every mirror set. Both scramble directions land here
+    ///     (glasses mirroring a monitor, or a monitor mirroring the
+    ///     glasses — either way one display is a mirror slave). We dissolve
+    ///     ALL sets, not just glasses-involved ones, because a glasses
+    ///     display slaved as a mirror reports the *master's* resolution
+    ///     (observed 2026-07-01: glasses mirroring the LG 4K enumerate as
+    ///     3840×2160 inactive) and therefore can't be identified until the
+    ///     set is dissolved. Mirroring is never intentional on this
+    ///     dev machine.
+    ///  2. Ensure the user's intended main display is main: the current
+    ///     main if it isn't the glasses, otherwise the largest non-glasses
+    ///     active display, moved to origin (0,0).
+    ///  3. Park the glasses as an extended display to the right of all
+    ///     real displays so the cursor path is predictable until POC 4H
+    ///     capture removes them from the arrangement.
     ///
-    /// Each step triggers a CG reconfig event, which calls this function
-    /// again with new state. The activate-before-SBS ordering is intentional:
-    /// POC 4F observed that engaging SBS while the display is OUT of the
-    /// arrangement causes macOS to drop the display entirely. Activating it
-    /// first gives macOS a chance to track the EDID change as a mode update
-    /// rather than a disconnect.
-    fileprivate func attachToGlassesDisplayIfAvailable() {
-        guard !attachedToGlassesScreen else {
-            pocLog("attach: skipped (already attached)")
+    /// When the glasses are hidden inside a mirror set, one pass can't do
+    /// steps 2–3 (the glasses aren't identifiable yet); that pass only
+    /// dissolves mirrors, and the settle re-check runs the next pass on
+    /// the un-mirrored state until nothing needs fixing.
+    ///
+    /// Returns true if attach must wait: either a change was submitted
+    /// (reconfig + settle re-check will re-enter) or a previous change is
+    /// still settling.
+    private func normalizeDisplayConfigurationIfNeeded() -> Bool {
+        guard capturedDisplayID == nil else { return false }
+        guard !guardianInFlight else {
+            fix1Log("guardian: own change still settling — deferring attach to re-check")
+            return true
+        }
+
+        let displays = enumerateCGDisplays()
+        let mirrorSlaves = displays.filter {
+            CGDisplayMirrorsDisplay($0.id) != kCGNullDirectDisplay
+        }
+        let staleModes = staleMirrorModeDisplays(in: displays)
+        let glasses = findGlassesCGDisplay() // nil while glasses are a mirror slave
+        let glassesIsMain = glasses.map { CGDisplayIsMain($0.id) != 0 } ?? false
+
+        guard !mirrorSlaves.isEmpty || glassesIsMain || !staleModes.isEmpty else { return false }
+
+        // Snapshot the scrambled state BEFORE fixing it — this is the
+        // Step 1 evidence of what macOS restored on this plug-in.
+        logDisplayInventory(context: "pre-normalize")
+        fix1Log("guardian: fixing — mirrorSlaves=\(mirrorSlaves.map(\.id)) " +
+            "staleModes=\(staleModes.map(\.display.id)) " +
+            "glassesIsMain=\(glassesIsMain) glassesID=\(glasses.map { String($0.id) } ?? "unidentified")")
+
+        var configRef: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
+            fix1Log("guardian: CGBeginDisplayConfiguration FAILED — leaving arrangement as-is")
+            return false
+        }
+
+        for slave in mirrorSlaves {
+            let rc = CGConfigureDisplayMirrorOfDisplay(config, slave.id, kCGNullDirectDisplay)
+            fix1Log("guardian: un-mirror id=\(slave.id) rc=\(rc.rawValue)")
+            // Breaking the mirror does not restore the slave's own video
+            // mode — it stays in the master's mode (the Samsung was left
+            // at the glasses' 3840×1080 after un-mirroring, 2026-07-06).
+            // Restore the default mode in the same transaction. Skip the
+            // glasses: their mode is EDID/SBS-controlled, not ours to set.
+            if !isGlassesDisplay(slave.id), let def = defaultDisplayMode(for: slave.id) {
+                let rcMode = CGConfigureDisplayWithDisplayMode(config, slave.id, def, nil)
+                fix1Log("guardian: restore default mode id=\(slave.id) " +
+                    "-> \(def.pixelWidth)x\(def.pixelHeight)@\(def.refreshRate) rc=\(rcMode.rawValue)")
+            }
+        }
+
+        // Heal displays already left stale by an earlier dissolved mirror
+        // (e.g. the state persisted from before this app launch).
+        for (stale, def) in staleModes where !mirrorSlaves.contains(where: { $0.id == stale.id }) {
+            let rc = CGConfigureDisplayWithDisplayMode(config, stale.id, def, nil)
+            fix1Log("guardian: reset stale mirror-mode id=\(stale.id) " +
+                "-> \(def.pixelWidth)x\(def.pixelHeight)@\(def.refreshRate) rc=\(rc.rawValue)")
+        }
+
+        if let glasses, glassesIsMain {
+            let others = displays.filter { $0.id != glasses.id && $0.isActive }
+            let currentMain = CGMainDisplayID()
+            let intendedMain = others.first { $0.id == currentMain }
+                ?? others.max { $0.width * $0.height < $1.width * $1.height }
+            if let intendedMain {
+                let rcMain = CGConfigureDisplayOrigin(config, intendedMain.id, 0, 0)
+                // Right of ALL real displays: the sum of their widths is a
+                // guaranteed-clear x even if their exact post-transaction
+                // origins shift (CG places origins as close as possible to
+                // the request without overlap).
+                let rightEdge = others.reduce(Int32(0)) { $0 + Int32($1.width) }
+                let rcGlasses = CGConfigureDisplayOrigin(config, glasses.id, rightEdge, 0)
+                fix1Log("guardian: main -> id=\(intendedMain.id) " +
+                    "(\(intendedMain.width)x\(intendedMain.height)) rc=\(rcMain.rawValue); " +
+                    "glasses origin -> (\(rightEdge),0) rc=\(rcGlasses.rawValue)")
+            } else {
+                fix1Log("guardian: glasses are main but no other active display found — skipping main fix")
+            }
+        }
+
+        guardianInFlight = true
+        let rc = CGCompleteDisplayConfiguration(config, .permanently)
+        fix1Log("guardian: CGCompleteDisplayConfiguration(.permanently) rc=\(rc.rawValue)")
+        if rc != .success {
+            guardianInFlight = false
+            return false
+        }
+        // Our transaction's reconfig callbacks arrive over the next few
+        // hundred ms; suppress guardian re-entry until they settle, then
+        // re-run attach once against the settled state (this is also what
+        // drives the second guardian pass in the mirrored-glasses case).
+        DispatchQueue.main.asyncAfter(deadline: .now() + guardianSettleDelay) { [weak self] in
+            guard let self = self else { return }
+            self.guardianInFlight = false
+            fix1Log("guardian: settle window over — re-checking arrangement")
+            self.logDisplayInventory(context: "post-normalize")
+            self.attachToGlasses()
+        }
+        return true
+    }
+
+    // MARK: - POC 4H exclusive capture flow
+
+    /// POC 4H replacement for POC 4F's attach state machine. The shape is
+    /// much simpler — capture replaces the multi-step "bring into
+    /// arrangement → un-mirror → wait → position" dance because the captured
+    /// display is *removed* from the arrangement entirely (which is POC 4H's
+    /// headline goal). Driven by app launch, reconfig callbacks, and IMU
+    /// init completion; each call does at most one step:
+    ///
+    ///   no glasses CG display                    -> wait for next reconfig
+    ///   glasses present at width != 3840         -> engageSBS, wait
+    ///   glasses at 3840×1080 + not captured      -> CGDisplayCaptureWithOptions
+    ///   captured + no render window              -> build borderless window
+    ///                                               on CGDisplayBounds and
+    ///                                               re-host GameViewController
+    ///
+    /// Capture failure honors POC 4H decision D1: log loudly with
+    /// `POC4H[capture-fail]` and stop. No runtime fallback to POC 4F's
+    /// in-arrangement pattern; the user wants ground-truth on which
+    /// hardware/macOS configs capture works on.
+    fileprivate func attachToGlasses() {
+        guard captureWindow == nil else {
+            pocLog("attach: skipped (capture window already up)")
+            return
+        }
+        // Step 0 (FIX-1 guardian): undo macOS's scrambled per-topology
+        // restore (mirroring in either direction, glasses as main) before
+        // anything else touches the displays. If a change was submitted —
+        // or one is still settling — bail; the settle re-check re-enters
+        // this function against a sane arrangement.
+        if normalizeDisplayConfigurationIfNeeded() {
             return
         }
         guard let glasses = findGlassesCGDisplay() else {
             pocLog("attach: no glasses-shaped CG display found — waiting")
             return
         }
+        pocLog("attach: glasses CG id=\(glasses.id) \(glasses.width)x\(glasses.height) active=\(glasses.isActive)")
 
-        let screen = nsScreen(for: glasses.id)
-        pocLog("attach: glasses CG id=\(glasses.id) \(glasses.width)x\(glasses.height) mirrorsOf=\(glasses.mirrorsDisplay) active=\(glasses.isActive) inArrangement=\(screen != nil)")
-
-        // Step 1: not in the desktop arrangement → activate it.
-        if screen == nil {
-            pocLog("attach: glasses not in arrangement — activating via CGConfigureDisplayOrigin")
-            _ = bringGlassesIntoArrangement(glasses.id)
-            return
-        }
-
-        // Step 2: in arrangement but still in 2D (1920×1080) → engage SBS.
-        if glasses.width == 1920 && glasses.height == 1080 {
-            pocLog("attach: glasses in arrangement at 2D mode — requesting SBS engage")
+        // Step 1: not yet SBS → engage. The reconfig event from the EDID
+        // change will re-enter this function and we'll take the capture
+        // branch.
+        if glasses.width != 3840 {
+            pocLog("attach: glasses not yet in SBS (3840×1080) — requesting SBS engage")
             engageSBSIfReady()
             return
         }
 
-        // Step 3: in arrangement at 3840×1080 → move window. Done.
-        if glasses.width == 3840 && glasses.height == 1080 {
-            configureWindow(on: screen!)
-            attachedToGlassesScreen = true
-            pocLog("attach: complete — renderer window now on glasses display \"\(screen!.localizedName)\"")
-            return
+        // Step 2: take exclusive ownership of the glasses display. The
+        // option is `kCGCaptureNoOptions` (= 0). The "no-fill" alternative
+        // is deprecated in the macOS 26.4 SDK (POC 4H verification §6.3);
+        // the initial black-fill flash is overwritten by the first Metal
+        // frame anyway.
+        if capturedDisplayID == nil {
+            poc4hLog("capture", "calling CGDisplayCaptureWithOptions(id=\(glasses.id), .noOptions)")
+            let rc = CGDisplayCaptureWithOptions(glasses.id, CGCaptureOptions(rawValue: 0))
+            guard rc == .success else {
+                // POC 4H D1 — fail loudly, no fallback. Leave sbsEngaged
+                // latched so we don't ping-pong on the next reconfig event.
+                poc4hLog("capture-fail",
+                    "CGDisplayCaptureWithOptions FAILED rc=\(rc.rawValue) " +
+                    "(id=\(glasses.id) \(glasses.width)×\(glasses.height)) — " +
+                    "stopping POC 4H attach; not falling back to POC 4F pattern"
+                )
+                return
+            }
+            capturedDisplayID = glasses.id
+            poc4hLog("capture", "owning glasses display id=\(glasses.id)")
+
+            // Phase C — confirm post-capture state matches expectations.
+            let postBounds = CGDisplayBounds(glasses.id)
+            poc4hLog("mode",
+                "post-capture CGDisplayBounds=\(postBounds) " +
+                "pixelsWide=\(CGDisplayPixelsWide(glasses.id)) " +
+                "pixelsHigh=\(CGDisplayPixelsHigh(glasses.id))"
+            )
+            let stillEnumerated = enumerateCGDisplays().contains { $0.id == glasses.id }
+            let stillActive = CGDisplayIsActive(glasses.id) != 0
+            poc4hLog("enum",
+                "post-capture CG sees glasses id=\(glasses.id): enumerated=\(stillEnumerated) active=\(stillActive)"
+            )
         }
 
-        pocLog("attach: unexpected glasses dimensions \(glasses.width)x\(glasses.height) — no action")
+        // Step 3: build the borderless render window at the captured
+        // display's CG bounds, sitting at CGShieldingWindowLevel() (the
+        // level the capture shield itself uses — SDL2's capture path picks
+        // the same level; POC 4H verification §8.1/§8.4). Do NOT use
+        // .statusBar (POC 4F's pre-capture workaround) or
+        // kCGMainMenuWindowLevel+1 (SDL3's no-capture model).
+        //
+        // Coordinate flip: CGDisplayBounds is CG-space (top-left origin,
+        // Y down); NSWindow frames are AppKit-space (bottom-left origin,
+        // Y up). Passing CG bounds straight through put the window
+        // entirely BELOW the glasses panel — the user saw only the black
+        // capture shield ("glasses look off", observed 2026-07-01). Flip
+        // via the main display's height, same conversion SDL2's
+        // Cocoa_GetDisplayBounds uses.
+        let cgBounds = CGDisplayBounds(capturedDisplayID!)
+        let mainCGHeight = CGDisplayBounds(CGMainDisplayID()).height
+        let bounds = CGRect(
+            x: cgBounds.origin.x,
+            y: mainCGHeight - cgBounds.origin.y - cgBounds.height,
+            width: cgBounds.width,
+            height: cgBounds.height
+        )
+        poc4hLog("attach", "window frame: CG bounds=\(cgBounds) -> AppKit frame=\(bounds) (mainCGHeight=\(mainCGHeight))")
+        let window = KeyableBorderlessWindow(
+            contentRect: bounds,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.backgroundColor = .black
+        window.hasShadow = false
+        window.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+
+        // Move the GameViewController off the storyboard window and onto
+        // ours. The storyboard window was orderOut'd at launch; we extract
+        // its contentViewController and re-host it here so the existing
+        // MTKView + Renderer instance (with the wired SCKit capture and
+        // IMU) continues running uninterrupted.
+        let storyboardWindow = NSApp.windows.first { $0 !== window }
+        if let storyboardWindow,
+           let vc = storyboardWindow.contentViewController as? GameViewController {
+            storyboardWindow.contentViewController = nil
+            window.contentViewController = vc
+            // Assigning a contentViewController makes AppKit resize the
+            // window to the VC's view size (the storyboard's 800×600),
+            // shrinking our render to a corner of the captured display
+            // (observed 2026-07-01). Re-assert the display bounds after
+            // the re-host so the MTKView fills the full 3840×1080 panel.
+            window.setFrame(bounds, display: true)
+        } else {
+            poc4hLog("attach", "WARNING — could not find storyboard GameViewController to re-host; " +
+                                "render window may be empty")
+        }
+
+        window.makeKeyAndOrderFront(nil)
+        captureWindow = window
+        poc4hLog("attach",
+            "borderless window installed on captured display — frame=\(window.frame) " +
+            "level=\(CGShieldingWindowLevel()) (= CGShieldingWindowLevel)"
+        )
     }
 
-    /// Forwarded from the C-callback trampoline. Re-runs the attach check
-    /// whenever any display add/remove/reconfigure event fires.
+    /// Forwarded from the C-callback trampoline. Re-runs the attach state
+    /// machine, and tears down on a TRUE disconnect (captured display went
+    /// inactive). Uses `CGDisplayIsActive` for liveness (POC 4H verification
+    /// §6.3 — the older per-display capture-state predicate has been
+    /// deprecated since 10.9 and shouldn't be used to test our own capture
+    /// state anyway; the source of truth is our `capturedDisplayID` latch).
     fileprivate func handleDisplayReconfiguration(
         display: CGDirectDisplayID,
         flags: CGDisplayChangeSummaryFlags
     ) {
-        let glassesCG = findGlassesCGDisplay()
-        let glassesPresent = glassesCG != nil
-        pocLog("handleReconfig: display=\(display) flags=[\(describeFlags(flags))] glassesPresent=\(glassesPresent) attached=\(attachedToGlassesScreen) imuInit=\(imu != nil) sbsEngaged=\(sbsEngaged)")
+        let glassesPresent = findGlassesCGDisplay() != nil
+        let capturedStillActive = capturedDisplayID.map { CGDisplayIsActive($0) != 0 } ?? false
+        poc4hLog("reconfig",
+            "handle display=\(display) flags=[\(describeFlags(flags))] " +
+            "glassesPresent=\(glassesPresent) captured=\(capturedDisplayID.map(String.init) ?? "nil") " +
+            "capturedStillActive=\(capturedStillActive) imuInit=\(imu != nil) sbsEngaged=\(sbsEngaged)"
+        )
 
-        // Only tear down on a TRUE disconnect, signalled by losing a display
-        // we'd previously fully attached to. During the activate→engage
-        // dance the glasses can transiently disappear from `findGlassesCG`
-        // (e.g. between the SBS engage and the new 3840×1080 device
-        // appearing in CG), and tearing down then would derail the next
-        // step.
-        if attachedToGlassesScreen, !glassesPresent {
-            pocLog("handleReconfig: previously-attached glasses display disappeared — tearing down")
-            attachedToGlassesScreen = false
+        // Disconnect: we owned a display and it's gone or inactive. Release
+        // the capture, drop the window, reset the SBS latch, and tear down
+        // the IMU. The reconfig event for a replug will re-init from scratch.
+        if capturedDisplayID != nil, !capturedStillActive || !glassesPresent {
+            poc4hLog("reconfig", "captured display gone or inactive — tearing down")
+            releaseCapturedDisplayIfNeeded(reason: "reconfig:disconnect")
+            captureWindow?.orderOut(nil)
+            // Hand the GameViewController back to the storyboard window
+            // before dropping our window, so a clean reconnect can find it
+            // via NSApp.windows.first?.contentViewController.
+            if let storyboardWindow = NSApp.windows.first(where: { $0 !== captureWindow }),
+               let vc = captureWindow?.contentViewController as? GameViewController {
+                captureWindow?.contentViewController = nil
+                storyboardWindow.contentViewController = vc
+            }
+            captureWindow = nil
             sbsEngaged = false
             teardownIMU()
         }
@@ -513,69 +896,35 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             tryInitializeIMU()
         }
 
-        attachToGlassesDisplayIfAvailable()
+        // FIX-1: the callback fires both before (.beginConfigurationFlag)
+        // and after each change. The guardian and attach must only look at
+        // settled post-change state (per audit H3, displays can transiently
+        // read wrong mid-change), so stop here on the "before" event.
+        if flags.contains(.beginConfigurationFlag) {
+            return
+        }
+
+        // FIX-1 Step 1 — fingerprint every display on the events that
+        // change identity or topology, so replug/SBS cycles show whether
+        // the glasses' UUID is stable.
+        if !flags.isDisjoint(with: [.addFlag, .removeFlag, .setModeFlag, .setMainFlag,
+                                    .mirrorFlag, .unMirrorFlag, .enabledFlag, .disabledFlag]) {
+            logDisplayInventory(context: "reconfig:\(describeFlags(flags))")
+        }
+
+        attachToGlasses()
     }
 
-    /// Drop a display out of its mirror set so it becomes an Extended
-    /// display in the macOS arrangement. Best-effort — if the call fails
-    /// (e.g. permissions, transient CG error), we log and continue; the
-    /// user can still un-mirror manually via System Settings.
-    private func configureGlassesDisplayAsExtended(_ displayID: CGDirectDisplayID) {
-        pocLog("unMirror: beginning CGDisplayConfiguration for displayID=\(displayID)")
-        var config: CGDisplayConfigRef?
-        let beginResult = CGBeginDisplayConfiguration(&config)
-        guard beginResult == .success, let cfg = config else {
-            pocLog("unMirror: CGBeginDisplayConfiguration FAILED rc=\(beginResult.rawValue)")
+    /// Release any currently-held captured display. Safe to call when
+    /// nothing is captured. Logs an empty-op no-message in that case so
+    /// the wear-test log shows the release sequence ran at termination.
+    private func releaseCapturedDisplayIfNeeded(reason: String) {
+        guard let id = capturedDisplayID else {
+            poc4hLog("capture", "release skipped (nothing captured) reason=\(reason)")
             return
         }
-
-        // Passing kCGNullDirectDisplay as the master un-mirrors `displayID`.
-        let cfgResult = CGConfigureDisplayMirrorOfDisplay(cfg, displayID, kCGNullDirectDisplay)
-        guard cfgResult == .success else {
-            pocLog("unMirror: CGConfigureDisplayMirrorOfDisplay FAILED rc=\(cfgResult.rawValue)")
-            CGCancelDisplayConfiguration(cfg)
-            return
-        }
-
-        let completeResult = CGCompleteDisplayConfiguration(cfg, .permanently)
-        if completeResult != .success {
-            pocLog("unMirror: CGCompleteDisplayConfiguration FAILED rc=\(completeResult.rawValue)")
-        } else {
-            pocLog("unMirror: complete — glasses display is now Extended")
-        }
-    }
-
-    // MARK: - Window configuration (Step 3)
-
-    /// Make the storyboard window borderless and fullscreen on the target display.
-    /// The storyboard creates a titled window with decorations; we strip those and
-    /// reposition it onto the glasses display (or main display as fallback).
-    private func configureWindow(on screen: NSScreen) {
-        guard let window = NSApp.windows.first else {
-            print("ERROR: No window found — storyboard may not have loaded.")
-            return
-        }
-
-        // .borderless removes title bar, traffic lights, and resize handles.
-        window.styleMask = [.borderless]
-        window.hasShadow = false
-        window.backgroundColor = .black
-
-        // Fill the target screen completely.
-        window.setFrame(screen.frame, display: true)
-
-        // POC 4D — .statusBar sits above the menu-bar and Dock layers, so
-        // even with `.hideMenuBar, .hideDock` in presentationOptions, the
-        // window covers the small reserved strip at the bottom of the
-        // screen where the Dock would otherwise sit. Earlier we used
-        // .normal (below system UI), which left a hairline of desktop
-        // background visible at the bottom of the glasses display.
-        // .screenSaver is higher still but blocks Cmd+Tab; .statusBar
-        // keeps Cmd+Tab working.
-        window.level = .statusBar
-
-        window.makeKeyAndOrderFront(nil)
-
-        print("Window configured: frame=\(window.frame) on \"\(screen.localizedName)\"")
+        let rc = CGDisplayRelease(id)
+        poc4hLog("capture", "CGDisplayRelease(id=\(id)) rc=\(rc.rawValue) reason=\(reason)")
+        capturedDisplayID = nil
     }
 }
