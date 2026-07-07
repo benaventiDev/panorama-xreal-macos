@@ -121,10 +121,56 @@ final class KeyableBorderlessWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
+/// AV-1 C3 crash fix (2026-07-06): one immortal worker thread for the FFI
+/// calls that drive hidapi's IOHIDManager. hidapi schedules its manager on
+/// the run loop of the thread that first initializes it and keeps that
+/// reference for the life of the process. xreal_init used to run on
+/// DispatchQueue.global(), whose worker threads get recycled when idle —
+/// after a 2-minute unplugged wait the captured CFRunLoop was freed, and
+/// the next replug trapped with EXC_BREAKPOINT (PAC check) inside
+/// IOHIDDeviceScheduleWithRunLoop → CFRunLoopAddSource when the manager
+/// scheduled the newly matched glasses on the dead run loop. Running every
+/// xreal_init here guarantees the run loop hidapi captures outlives it.
+final class FFIWorkThread: NSObject {
+    private var thread: Thread!
+
+    private final class Work: NSObject {
+        let block: () -> Void
+        init(_ block: @escaping () -> Void) { self.block = block }
+    }
+
+    override init() {
+        super.init()
+        let t = Thread {
+            // A port source keeps the run loop from returning immediately
+            // so perform(on:) can deliver work; hidapi also spins this
+            // run loop internally while enumerating devices.
+            RunLoop.current.add(NSMachPort(), forMode: .default)
+            while true {
+                RunLoop.current.run(mode: .default, before: .distantFuture)
+            }
+        }
+        t.name = "xreal-ffi"
+        t.qualityOfService = .userInitiated
+        thread = t
+        t.start()
+    }
+
+    func async(_ block: @escaping () -> Void) {
+        perform(#selector(run(_:)), on: thread, with: Work(block), waitUntilDone: false)
+    }
+
+    @objc private func run(_ work: Work) {
+        work.block()
+    }
+}
+
 @main
 class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var imu: XrealIMU?
+    // All xreal_init calls run on this thread — see FFIWorkThread doc.
+    private let ffiThread = FFIWorkThread()
     private var pollTimer: Timer?
     private var startTime: CFAbsoluteTime = 0
     private var screenCapture: ScreenCapture?
@@ -297,9 +343,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             pocLog("tryInit: skipped (init already in flight)")
             return
         }
-        pocLog("tryInit: dispatching XrealIMU() to background (attempt #\(imuRetryCount + 1))")
+        pocLog("tryInit: dispatching XrealIMU() to ffi thread (attempt #\(imuRetryCount + 1))")
         imuInitInFlight = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        ffiThread.async { [weak self] in
             let initStart = CFAbsoluteTimeGetCurrent()
             let newIMU: XrealIMU
             do {

@@ -14,6 +14,16 @@ enum XrealDisplayMode: Int32 {
 
 class XrealIMU {
 
+    // AV-1 (audit C3): unexpected FFI codes on the 60 Hz poll path must
+    // degrade to nil, never crash — on unplug the Rust reader thread can
+    // die many frames before Swift teardown runs, and a yanked peripheral
+    // taking down the app while it holds the display capture is the worst
+    // failure mode. Dedup so a persistent bad code logs once, not at 60 Hz
+    // (benign race if both poll threads hit it simultaneously — worst case
+    // is a duplicate log line).
+    private var lastLoggedOrientationRC: Int32 = 0
+    private var lastLoggedAngularVelocityRC: Int32 = 0
+
     init() throws {
         let rc = xreal_init()
         switch rc {
@@ -31,9 +41,12 @@ class XrealIMU {
     func latestQuaternion() -> simd_quatf? {
         var buf = [Float](repeating: 0, count: 4)
         let rc = xreal_get_orientation(&buf)
-        if rc == -4 { return nil }
         guard rc == 0 else {
-            fatalError("xreal_get_orientation failed with rc=\(rc)")
+            if rc != -4, rc != lastLoggedOrientationRC {
+                lastLoggedOrientationRC = rc
+                pocLog("XrealIMU: xreal_get_orientation rc=\(rc) — returning nil")
+            }
+            return nil
         }
         // WXYZ scalar-first: buf[0]=W, buf[1]=X, buf[2]=Y, buf[3]=Z
         return simd_quatf(ix: buf[1], iy: buf[2], iz: buf[3], r: buf[0])
@@ -55,9 +68,12 @@ class XrealIMU {
     func latestAngularVelocity() -> SIMD3<Float>? {
         var buf = [Float](repeating: 0, count: 3)
         let rc = xreal_get_angular_velocity(&buf)
-        if rc == -4 { return nil }
         guard rc == 0 else {
-            fatalError("xreal_get_angular_velocity failed with rc=\(rc)")
+            if rc != -4, rc != lastLoggedAngularVelocityRC {
+                lastLoggedAngularVelocityRC = rc
+                pocLog("XrealIMU: xreal_get_angular_velocity rc=\(rc) — returning nil")
+            }
+            return nil
         }
         return SIMD3<Float>(buf[0], buf[1], buf[2])
     }
