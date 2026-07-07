@@ -186,6 +186,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // argument to CGDisplayRelease on teardown.
     private var capturedDisplayID: CGDirectDisplayID?
 
+    // POC 4I probe 7 (TEMPORARY) — mirror-path latency wear-test. Active when
+    // launched with POC4I_MIRROR=1: instead of capturing the glasses, we
+    // create a 3840×1080 virtual display, hardware-mirror the glasses onto
+    // it, and put the render window on the virtual display. The retained
+    // object IS the virtual display's lifetime.
+    private let poc4iMirrorMode = ProcessInfo.processInfo.environment["POC4I_MIRROR"] == "1"
+    private var poc4iVirtualDisplay: CGVirtualDisplay?
+    private var poc4iMirrorConfigured = false
+
     // POC 4H — the borderless window we built on the captured display. Owns
     // the GameViewController for the duration of capture. The storyboard's
     // original titled window is orderOut'd at launch and never re-shown;
@@ -286,6 +295,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        poc4iTeardownMirror()
         releaseCapturedDisplayIfNeeded(reason: "applicationWillTerminate")
     }
 
@@ -778,6 +788,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// in-arrangement pattern; the user wants ground-truth on which
     /// hardware/macOS configs capture works on.
     fileprivate func attachToGlasses() {
+        // POC 4I probe 7 (TEMPORARY): mirror path replaces guardian+capture.
+        if poc4iMirrorMode {
+            attachViaMirror()
+            return
+        }
         guard captureWindow == nil else {
             pocLog("attach: skipped (capture window already up)")
             return
@@ -900,6 +915,150 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             "borderless window installed on captured display — frame=\(window.frame) " +
             "level=\(CGShieldingWindowLevel()) (= CGShieldingWindowLevel)"
         )
+    }
+
+    // MARK: - POC 4I probe 7 mirror path (TEMPORARY — delete after wear-test)
+
+    /// Alternate attach flow for the mirror-path latency wear-test
+    /// (POC4I_MIRROR=1): create a 3840×1080@60 virtual display, hardware-
+    /// mirror the glasses onto it, render on the virtual display. No FIX-1
+    /// guardian (it would dissolve our mirror), no CGDisplayCapture (mutually
+    /// exclusive with mirroring, and virtual-display work silently fails
+    /// under a held capture — probe 4). Re-entrant: each call does one step,
+    /// display-reconfig events and asyncAfter re-enter until live.
+    private func attachViaMirror() {
+        guard captureWindow == nil else { return }
+        var count: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        CGGetOnlineDisplayList(16, &ids, &count)
+        let online = Array(ids[0..<Int(count)])
+        guard let glasses = online.first(where: { isGlassesDisplay($0) }) else {
+            poc4hLog("4I-mirror", "no glasses online — waiting")
+            return
+        }
+        // Step 1: SBS must be engaged before we mirror (3840 px wide).
+        if poc4iVirtualDisplay == nil && CGDisplayPixelsWide(glasses) != 3840 {
+            poc4hLog("4I-mirror", "glasses at \(CGDisplayPixelsWide(glasses))px — engaging SBS")
+            engageSBSIfReady()
+            return
+        }
+        // Step 2: create the virtual display, then let it register (probe
+        // notes: force-hidpi settle delay before mirror config).
+        if poc4iVirtualDisplay == nil {
+            let desc = CGVirtualDisplayDescriptor()
+            desc.setDispatchQueue(DispatchQueue.main)
+            desc.name = "POC4I Mirror Source"
+            desc.vendorID = 0x4D49
+            desc.productID = 0x5252
+            desc.serialNum = 0x0007
+            desc.maxPixelsWide = 3840
+            desc.maxPixelsHigh = 1080
+            desc.sizeInMillimeters = CGSize(width: 895, height: 252)
+            desc.redPrimary = CGPoint(x: 0.680, y: 0.320)
+            desc.greenPrimary = CGPoint(x: 0.265, y: 0.690)
+            desc.bluePrimary = CGPoint(x: 0.150, y: 0.060)
+            desc.whitePoint = CGPoint(x: 0.3127, y: 0.3290)
+            guard let vd = CGVirtualDisplay(descriptor: desc) else {
+                poc4hLog("4I-mirror", "CGVirtualDisplay init FAILED")
+                return
+            }
+            let settings = CGVirtualDisplaySettings()
+            settings.hiDPI = 0
+            settings.modes = [CGVirtualDisplayMode(width: 3840, height: 1080, refreshRate: 60)!]
+            let ok = vd.apply(settings)
+            poc4hLog("4I-mirror", "virtual display created id=\(vd.displayID) applySettings=\(ok)")
+            guard ok else { return }
+            poc4iVirtualDisplay = vd
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.attachViaMirror()
+            }
+            return
+        }
+        guard let vd = poc4iVirtualDisplay else { return }
+        // Step 3: glasses hardware-mirror the virtual display. Same
+        // transaction also un-hijacks any real monitor the scrambled
+        // arrangement pulled into mirroring our new virtual (the Samsung
+        // does this on every new-display creation on this machine), and
+        // restores its default mode (FIX-1 lesson).
+        if !poc4iMirrorConfigured {
+            var cfg: CGDisplayConfigRef?
+            var rc = CGBeginDisplayConfiguration(&cfg)
+            for d in online where d != glasses && CGDisplayMirrorsDisplay(d) == vd.displayID {
+                rc = CGConfigureDisplayMirrorOfDisplay(cfg, d, kCGNullDirectDisplay)
+                poc4hLog("4I-mirror", "un-hijack id=\(d) rc=\(rc.rawValue)")
+                if let def = defaultDisplayMode(for: d) {
+                    _ = CGConfigureDisplayWithDisplayMode(cfg, d, def, nil)
+                }
+            }
+            rc = CGConfigureDisplayMirrorOfDisplay(cfg, glasses, vd.displayID)
+            poc4hLog("4I-mirror", "mirror glasses(\(glasses)) <- virtual(\(vd.displayID)) rc=\(rc.rawValue)")
+            let done = CGCompleteDisplayConfiguration(cfg, .forSession)
+            poc4hLog("4I-mirror", "complete rc=\(done.rawValue)")
+            guard done == .success else { return }
+            poc4iMirrorConfigured = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.attachViaMirror()
+            }
+            return
+        }
+        // Step 4: render window on the VIRTUAL display (same window recipe
+        // as the capture path, including the CG→AppKit Y flip).
+        let cgBounds = CGDisplayBounds(vd.displayID)
+        let mainCGHeight = CGDisplayBounds(CGMainDisplayID()).height
+        let bounds = CGRect(
+            x: cgBounds.origin.x,
+            y: mainCGHeight - cgBounds.origin.y - cgBounds.height,
+            width: cgBounds.width,
+            height: cgBounds.height
+        )
+        poc4hLog("4I-mirror", "window on virtual: CG=\(cgBounds) -> AppKit=\(bounds)")
+        let window = KeyableBorderlessWindow(
+            contentRect: bounds,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.backgroundColor = .black
+        window.hasShadow = false
+        window.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+        let storyboardWindow = NSApp.windows.first { $0 !== window }
+        if let storyboardWindow,
+           let vc = storyboardWindow.contentViewController as? GameViewController {
+            storyboardWindow.contentViewController = nil
+            window.contentViewController = vc
+            window.setFrame(bounds, display: true)
+        } else {
+            poc4hLog("4I-mirror", "WARNING — no GameViewController to re-host")
+        }
+        window.makeKeyAndOrderFront(nil)
+        captureWindow = window
+        poc4hLog("4I-mirror",
+            "mirror path LIVE — rendering on virtual id=\(vd.displayID), glasses hardware-mirror it")
+    }
+
+    /// Mirror-path teardown: un-mirror + restore the glasses' SBS mode in
+    /// ONE transaction (FIX-1 lesson: mode restore must ride the same
+    /// transaction or the slave wedges), THEN release the virtual display
+    /// object last (force-hidpi ordering).
+    private func poc4iTeardownMirror() {
+        guard poc4iMirrorMode else { return }
+        if poc4iMirrorConfigured,
+           let glasses = enumerateCGDisplays().first(where: { isGlassesDisplay($0.id) })?.id {
+            var cfg: CGDisplayConfigRef?
+            _ = CGBeginDisplayConfiguration(&cfg)
+            var rc = CGConfigureDisplayMirrorOfDisplay(cfg, glasses, kCGNullDirectDisplay)
+            poc4hLog("4I-mirror", "teardown un-mirror rc=\(rc.rawValue)")
+            let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue!] as CFDictionary
+            if let modes = CGDisplayCopyAllDisplayModes(glasses, opts) as? [CGDisplayMode],
+               let native = modes.filter({ $0.pixelWidth == 3840 && $0.pixelHeight == 1080 })
+                                 .max(by: { $0.refreshRate < $1.refreshRate }) {
+                _ = CGConfigureDisplayWithDisplayMode(cfg, glasses, native, nil)
+            }
+            rc = CGCompleteDisplayConfiguration(cfg, .forSession)
+            poc4hLog("4I-mirror", "teardown complete rc=\(rc.rawValue)")
+            poc4iMirrorConfigured = false
+        }
+        poc4iVirtualDisplay = nil
     }
 
     /// Forwarded from the C-callback trampoline. Re-runs the attach state
