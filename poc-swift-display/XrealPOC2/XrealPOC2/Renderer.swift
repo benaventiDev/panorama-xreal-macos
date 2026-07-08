@@ -75,6 +75,14 @@ class Renderer: NSObject, MTKViewDelegate {
     private let borderMargin: Float = 0.03
     private let highlightColor = SIMD4<Float>(0.15, 0.95, 0.55, 1.0) // vivid green frame
 
+    // POC 4J-3a — Move Mode. While active, the selected monitor's border
+    // switches to a distinct color and thickens so it's unmistakable that the
+    // monitor is being manipulated (the 4J-2 selection frame, intensified for
+    // the mode). Purely visual; the mode's input routing lives in
+    // EventTapController + AppDelegate.
+    var moveModeActive = false
+    private let moveHighlightColor = SIMD4<Float>(1.0, 0.55, 0.10, 1.0) // vivid orange frame
+
     // POC 4E — billboard mode is GLOBAL (the whole wall shares one facing
     // rule). Default .yawOnly (wall-mounted feel) per the 4E wear-test.
     enum BillboardMode { case full, yawOnly }
@@ -217,6 +225,27 @@ class Renderer: NSObject, MTKViewDelegate {
         monitors.first { $0.index == index }?.capture = capture
     }
 
+    /// POC 4J-3a — add a single monitor quad WITHOUT disturbing the existing
+    /// ones (their live positions + capture textures survive). Used by the
+    /// menu-bar "Add Monitor" path. Its SCK capture is wired separately.
+    func addMonitor(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float) {
+        guard !monitors.contains(where: { $0.index == index }) else { return }
+        monitors.append(VirtualMonitor(index: index, worldPosition: position,
+                                       scale: scale, aspect: aspect))
+        monitors.sort { $0.index < $1.index }
+        print("Added monitor #\(index) (now \(monitors.count) in scene)")
+    }
+
+    /// POC 4J-3a — remove a single monitor quad (menu-bar "Remove Monitor").
+    /// Its ScreenCapture is stopped/released by AppDelegate; dropping the
+    /// VirtualMonitor also drops its texture ref. Fixes the selection if the
+    /// removed monitor was selected.
+    func removeMonitor(index: Int) {
+        monitors.removeAll { $0.index == index }
+        if selectedIndex == index { selectedIndex = monitors.last?.index ?? 1 }
+        print("Removed monitor #\(index) (now \(monitors.count) in scene)")
+    }
+
     func detachAllCaptures() {
         for m in monitors { m.capture = nil }
     }
@@ -257,6 +286,37 @@ class Renderer: NSObject, MTKViewDelegate {
         let hgt = baseMonitorHeight * m.scale
         print(String(format: "Monitor %d scale: %.2fx (%.2f m × %.2f m)%@",
                      m.index, m.scale, w, hgt, atBound ? " [at bound]" : ""))
+        onArrangementChanged?()
+    }
+
+    /// POC 4J-3a — continuous (mouse-drag) move of the selected monitor along
+    /// the wall. Same clamp as `nudgeSelected` but SILENT: Move Mode fires this
+    /// dozens of times per second, so it skips the per-call log and lets the
+    /// debounced arrangement save collapse the burst into one write.
+    func moveSelected(by delta: SIMD3<Float>) {
+        guard let m = selectedMonitor else { return }
+        m.worldPosition += delta
+        if m.worldPosition.z > minQuadZ { m.worldPosition.z = minQuadZ }
+        onArrangementChanged?()
+    }
+
+    /// POC 4J-3a — continuous (scroll-wheel) resize of the selected monitor.
+    /// Silent counterpart of `adjustSelectedScale`, for the same reason.
+    func scaleSelected(by multiplier: Float) {
+        guard let m = selectedMonitor else { return }
+        m.scale = max(minQuadScale, min(maxQuadScale, m.scale * multiplier))
+        onArrangementChanged?()
+    }
+
+    /// POC 4J-3a — per-monitor recenter (select + R): bring ONLY the selected
+    /// monitor back to dead-center of the wall (x=y=0 → straight ahead of the
+    /// recentered head), leaving depth, size, and every other monitor untouched.
+    /// The rigid-group "recenter the whole wall" is `recenter()` (⌘⌥R).
+    func recenterSelectedMonitor() {
+        guard let m = selectedMonitor else { return }
+        m.worldPosition.x = 0
+        m.worldPosition.y = 0
+        print("Monitor \(m.index) recentered to front-center")
         onArrangementChanged?()
     }
 
@@ -458,11 +518,15 @@ class Renderer: NSObject, MTKViewDelegate {
 
                 if m.index == selectedIndex {
                     // Highlight frame: a slightly larger white quad behind the
-                    // content, tinted with the highlight color.
-                    let borderModel = base * scaleMatrix(widthM + 2 * borderMargin,
-                                                         heightM + 2 * borderMargin, 1)
+                    // content, tinted with the highlight color. In Move Mode the
+                    // frame is thicker and orange so it's obvious the monitor is
+                    // being manipulated (4J-3a).
+                    let margin = moveModeActive ? borderMargin * 1.8 : borderMargin
+                    let color = moveModeActive ? moveHighlightColor : highlightColor
+                    let borderModel = base * scaleMatrix(widthM + 2 * margin,
+                                                         heightM + 2 * margin, 1)
                     drawQuad(encoder: encoder, mvp: vp * borderModel,
-                             texture: whiteTexture, tint: highlightColor)
+                             texture: whiteTexture, tint: color)
                 }
 
                 let contentModel = base * scaleMatrix(widthM, heightM, 1)

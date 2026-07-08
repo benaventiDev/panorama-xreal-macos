@@ -37,10 +37,22 @@ import CoreGraphics
 enum HotkeyAction {
     case scaleUp                       // ⌘⌥=  (keyCode 24)
     case scaleDown                     // ⌘⌥-  (keyCode 27)
-    case recenter                      // ⌘⌥R  (keyCode 15) — global head recenter
+    case recenterWall                  // ⌘⌥R  (keyCode 15) — rigid group recenter
     case toggleBillboard               // ⌘⌥B  (keyCode 11)
+    case toggleMoveMode                // ⌘⌥M  (keyCode 46)
     case selectMonitor(Int)            // ⌘⌥1/2/3
     case nudge(dx: Int, dy: Int, coarse: Bool) // ⌘⌥arrows (+⇧ = coarse)
+}
+
+/// POC 4J-3a — while Move Mode is active the tap swallows PLAIN (unmodified)
+/// keys too, routing them to monitor placement so they never leak to whatever
+/// app is focused behind the AR view. Mouse motion + scroll are captured
+/// separately (see `moveDeltaHandler` / `scrollHandler`).
+enum MoveModeKey {
+    case nudge(dx: Int, dy: Int)   // arrows
+    case selectMonitor(Int)        // 1/2/3
+    case resize(up: Bool)          // = / -
+    case exit                      // Esc
 }
 
 /// C-callable trampoline for CGEvent.tapCreate. Forwards to the controller
@@ -72,6 +84,20 @@ final class EventTapController {
     /// Invoked on the main thread when a registered global hotkey fires.
     var hotkeyHandler: ((HotkeyAction) -> Void)?
 
+    // MARK: - POC 4J-3a Move Mode
+
+    /// When true, mouse motion / scroll / plain keys are captured for monitor
+    /// placement instead of reaching the focused app. Set by AppDelegate when
+    /// it enters/exits Move Mode (which also decouples the hardware cursor).
+    var moveModeActive = false
+
+    /// Captured pointer delta (points, per event) while Move Mode is active.
+    var moveDeltaHandler: ((Double, Double) -> Void)?
+    /// Captured scroll-wheel delta while Move Mode is active (vertical axis).
+    var scrollHandler: ((Double) -> Void)?
+    /// A plain-key move-mode control fired (arrows / 1-2-3 / =/- / Esc).
+    var moveModeKeyHandler: ((MoveModeKey) -> Void)?
+
     var isRunning: Bool { tap != nil }
 
     // MARK: - Lifecycle
@@ -95,6 +121,7 @@ final class EventTapController {
             (1 << CGEventType.leftMouseDragged.rawValue) |
             (1 << CGEventType.rightMouseDragged.rawValue) |
             (1 << CGEventType.otherMouseDragged.rawValue) |
+            (1 << CGEventType.scrollWheel.rawValue) |
             (1 << CGEventType.keyDown.rawValue)
 
         let refcon = Unmanaged.passUnretained(self).toOpaque()
@@ -150,16 +177,66 @@ final class EventTapController {
             return Unmanaged.passUnretained(event)
 
         case .keyDown:
+            // Move Mode owns plain keys first so they can't leak to the app
+            // behind the AR view; ⌘⌥ hotkeys (incl. ⌘⌥M to exit) still work.
+            if moveModeActive, handleMoveModeKey(event) { return nil }
             if handleHotkey(event) { return nil } // swallow — don't let the focused app also see it
             return Unmanaged.passUnretained(event)
 
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            if moveModeActive {
+                // Captured: drive placement from the pointer delta and swallow
+                // so the pointer never moves the desktops behind the AR view.
+                let dx = event.getIntegerValueField(.mouseEventDeltaX)
+                let dy = event.getIntegerValueField(.mouseEventDeltaY)
+                moveDeltaHandler?(Double(dx), Double(dy))
+                return nil
+            }
             if confineCursor(event) { return nil } // swallowed: we already warped the pointer out
+            return Unmanaged.passUnretained(event)
+
+        case .scrollWheel:
+            if moveModeActive {
+                let d = event.getDoubleValueField(.scrollWheelEventDeltaAxis1)
+                scrollHandler?(d)
+                return nil
+            }
             return Unmanaged.passUnretained(event)
 
         default:
             return Unmanaged.passUnretained(event)
         }
+    }
+
+    /// POC 4J-3a — map a PLAIN (unmodified) keyDown to a Move Mode control.
+    /// Returns true (swallow) only for keys the mode owns; anything else falls
+    /// through to the normal ⌘⌥ hotkey path. Modified keys are never treated
+    /// as move-mode controls, so ⌘⌥R / ⌘⌥M etc. keep working during the mode.
+    private func handleMoveModeKey(_ event: CGEvent) -> Bool {
+        let flags = event.flags
+        guard !flags.contains(.maskCommand), !flags.contains(.maskAlternate),
+              !flags.contains(.maskControl) else {
+            return false
+        }
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        let key: MoveModeKey
+        switch keyCode {
+        case 123: key = .nudge(dx: -1, dy: 0)  // ←
+        case 124: key = .nudge(dx: 1, dy: 0)   // →
+        case 125: key = .nudge(dx: 0, dy: -1)  // ↓
+        case 126: key = .nudge(dx: 0, dy: 1)   // ↑
+        case 18:  key = .selectMonitor(1)
+        case 19:  key = .selectMonitor(2)
+        case 20:  key = .selectMonitor(3)
+        case 24:  key = .resize(up: true)      // =
+        case 27:  key = .resize(up: false)     // -
+        case 53:  key = .exit                  // Esc
+        default:  return false
+        }
+        let handler = moveModeKeyHandler
+        DispatchQueue.main.async { handler?(key) }
+        poc4jLog("move", "move-mode key keyCode=\(keyCode) -> \(key) (swallowed)")
+        return true
     }
 
     // MARK: - Task A: cursor confinement
@@ -231,8 +308,9 @@ final class EventTapController {
         // Everything else rejects Shift so ⌘⌥⇧<key> passes through.
         case 24 where !shift: action = .scaleUp         // =
         case 27 where !shift: action = .scaleDown       // -
-        case 15 where !shift: action = .recenter        // R
+        case 15 where !shift: action = .recenterWall    // R — rigid group recenter
         case 11 where !shift: action = .toggleBillboard // B
+        case 46 where !shift: action = .toggleMoveMode  // M
         case 18 where !shift: action = .selectMonitor(1) // 1
         case 19 where !shift: action = .selectMonitor(2) // 2
         case 20 where !shift: action = .selectMonitor(3) // 3

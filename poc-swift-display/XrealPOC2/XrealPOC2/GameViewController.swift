@@ -178,60 +178,34 @@ class GameViewController: NSViewController, MTKViewDelegate {
         }
     }
 
+    /// POC 4J-3a — the in-app keyDown monitor is now a THIN dispatcher into the
+    /// single command layer (AppCommands): no action logic (step sizes, resize
+    /// factors, which renderer call) lives here anymore — it's shared with the
+    /// global-hotkey and menu-bar paths. Only plain (non-⌘) keys reach here
+    /// (setupKeyboardMonitor lets ⌘ events pass straight through).
+    private var commands: AppCommands? { (NSApp.delegate as? AppDelegate)?.commands }
+
     private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
-        guard let renderer = renderer else { return event }
+        guard let commands = commands else { return event }
 
         switch event.keyCode {
-        case 33:       // [ — decrease IPD
-            renderer.adjustIPD(by: -0.001)
-            return nil
-        case 30:       // ] — increase IPD
-            renderer.adjustIPD(by: 0.001)
-            return nil
-        case 15:       // R — recenter head tracking
-            renderer.recenter()
-            return nil
-        case 123:      // ← — move selected monitor 5 cm left
-            renderer.nudgeSelected(by: SIMD3(-0.05, 0, 0))
-            return nil
-        case 124:      // → — move selected monitor 5 cm right
-            renderer.nudgeSelected(by: SIMD3(0.05, 0, 0))
-            return nil
-        case 125:      // ↓ — move selected monitor 5 cm down
-            renderer.nudgeSelected(by: SIMD3(0, -0.05, 0))
-            return nil
-        case 126:      // ↑ — move selected monitor 5 cm up
-            renderer.nudgeSelected(by: SIMD3(0, 0.05, 0))
-            return nil
-        case 43:       // , — move selected monitor 10 cm farther (debug depth)
-            renderer.nudgeSelected(by: SIMD3(0, 0, -0.10))
-            return nil
-        case 47:       // . — move selected monitor 10 cm closer (debug depth)
-            renderer.nudgeSelected(by: SIMD3(0, 0, 0.10))
-            return nil
-        case 24:       // = — scale selected monitor up (1.1×)
-            renderer.adjustSelectedScale(by: 1.1)
-            return nil
-        case 27:       // - — scale selected monitor down (0.9×)
-            renderer.adjustSelectedScale(by: 0.9)
-            return nil
-        case 18:       // 1 — select monitor 1
-            renderer.selectMonitor(1)
-            return nil
-        case 19:       // 2 — select monitor 2
-            renderer.selectMonitor(2)
-            return nil
-        case 20:       // 3 — select monitor 3
-            renderer.selectMonitor(3)
-            return nil
-        case 11:       // B — toggle full vs yaw-only billboard
-            renderer.toggleBillboardMode()
-            return nil
-        case 53:       // Escape — quit
-            NSApp.terminate(nil)
-            return nil
-        default:
-            return event
+        case 33: commands.adjustIPD(closer: true);  return nil  // [ — IPD closer (debug)
+        case 30: commands.adjustIPD(closer: false); return nil  // ] — IPD farther (debug)
+        case 15: commands.recenterMonitor();        return nil  // R — recenter SELECTED monitor (select+R)
+        case 123: commands.nudge(dx: -1, dy: 0, coarse: false); return nil  // ←
+        case 124: commands.nudge(dx: 1, dy: 0, coarse: false);  return nil  // →
+        case 125: commands.nudge(dx: 0, dy: -1, coarse: false); return nil  // ↓
+        case 126: commands.nudge(dx: 0, dy: 1, coarse: false);  return nil  // ↑
+        case 43: commands.nudgeDepth(-1); return nil  // , — farther (debug depth)
+        case 47: commands.nudgeDepth(1);  return nil  // . — closer (debug depth)
+        case 24: commands.resize(up: true);  return nil  // = — scale up
+        case 27: commands.resize(up: false); return nil  // - — scale down
+        case 18: commands.selectMonitor(1); return nil  // 1
+        case 19: commands.selectMonitor(2); return nil  // 2
+        case 20: commands.selectMonitor(3); return nil  // 3
+        case 11: commands.toggleBillboard(); return nil  // B
+        case 53: commands.quit(); return nil  // Escape — quit
+        default: return event
         }
     }
 }
