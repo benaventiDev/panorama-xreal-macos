@@ -87,6 +87,13 @@ func poc4iLog(_ tag: String, _ message: String) {
     pocEmit(String(format: "POC4I[t=%7.3fs][%@] %@", dt, tag, message))
 }
 
+/// POC 4J-1 daily-driver-usability lines. Tags: tap (event-tap lifecycle) /
+/// confine (cursor confinement) / hotkey (global hotkeys).
+func poc4jLog(_ tag: String, _ message: String) {
+    let dt = CFAbsoluteTimeGetCurrent() - pocLogStart
+    pocEmit(String(format: "POC4J[t=%7.3fs][%@] %@", dt, tag, message))
+}
+
 /// Render CGDisplayChangeSummaryFlags as a pipe-separated string so the
 /// console makes it obvious which kind of event fired (.addFlag is the
 /// one we care most about — that's a fresh plug-in).
@@ -206,6 +213,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var compositorDisplay: CGVirtualDisplay?
     private var contentDisplay: CGVirtualDisplay?
 
+    // POC 4J-1: one CGEventTap for cursor confinement (keep the pointer out
+    // of the invisible compositor rect) + global hotkeys (⌘⌥=/-/R/B). Owned
+    // here for the process lifetime; started when the mirror path goes live
+    // and stopped on teardown so no tap outlives the session. Its
+    // forbiddenRect is refreshed from the compositor's bounds whenever they
+    // can change (park / reposition / guardian settle).
+    private let eventTap = EventTapController()
+
     // Attach state-machine latches. virtualsParked: the post-creation
     // normalization/parking transaction ran (26.5 hijacks the Samsung into
     // mirroring every new virtual — probe unplanned finding). mirrorConfigured:
@@ -270,6 +285,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // streaming output behind a multi-KB flush threshold.
         setbuf(stdout, nil)
         pocLog("applicationDidFinishLaunching")
+
+        // POC 4J-1: route global hotkeys to the same renderer methods the
+        // in-app keyDown monitor uses. The tap itself is started later, once
+        // the mirror path is live (see buildRenderWindow).
+        eventTap.hotkeyHandler = { [weak self] action in
+            self?.handleGlobalHotkey(action)
+        }
 
         // FIX-1 Step 1 — baseline fingerprint of every display at launch,
         // before any guardian/attach activity touches the arrangement.
@@ -1147,6 +1169,44 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         renderWindow = window
         poc4iLog("attach",
             "mirror path LIVE — stereo window on compositor id=\(comp.displayID) frame=\(window.frame)")
+
+        // POC 4J-1: the compositor is now live and rendered onto — arm cursor
+        // confinement for its rect and start the shared event tap (also
+        // enables the global hotkeys). Degrades gracefully if Accessibility
+        // is denied; never blocks attach.
+        updateForbiddenRect()
+        eventTap.start()
+    }
+
+    /// POC 4J-1 — refresh the cursor-confinement rect from the compositor's
+    /// CURRENT bounds. Called whenever those bounds can change (park,
+    /// reposition, guardian settle). Clears the rect if the compositor is
+    /// gone so a stale confinement can't strand the cursor.
+    private func updateForbiddenRect() {
+        guard let comp = compositorDisplay else {
+            eventTap.forbiddenRect = nil
+            return
+        }
+        let bounds = CGDisplayBounds(comp.displayID)
+        if eventTap.forbiddenRect != bounds {
+            eventTap.forbiddenRect = bounds
+            poc4jLog("confine", "forbidden rect (compositor id=\(comp.displayID)) = \(bounds)")
+        }
+    }
+
+    /// POC 4J-1 — drive a global hotkey through the same renderer methods the
+    /// in-app keyDown monitor uses (GameViewController.handleKeyDown).
+    private func handleGlobalHotkey(_ action: HotkeyAction) {
+        guard let renderer = currentGameViewController?.renderer else {
+            poc4jLog("hotkey", "\(action) ignored — renderer not available")
+            return
+        }
+        switch action {
+        case .scaleUp:         renderer.adjustQuadScale(by: 1.1)
+        case .scaleDown:       renderer.adjustQuadScale(by: 0.9)
+        case .recenter:        renderer.recenter()
+        case .toggleBillboard: renderer.toggleBillboardMode()
+        }
     }
 
     /// Re-assert the render window's frame from the compositor's CURRENT
@@ -1155,6 +1215,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// the frame the window was built with.
     private func repositionRenderWindowIfNeeded() {
         guard let window = renderWindow, let comp = compositorDisplay else { return }
+        // A coordinate-space re-base also moves the compositor's CG bounds,
+        // so keep the cursor-confinement rect in sync before touching the
+        // window frame.
+        updateForbiddenRect()
         let frame = appKitFrame(forCGBounds: CGDisplayBounds(comp.displayID))
         if window.frame != frame {
             poc4iLog("attach", "compositor moved — re-framing window \(window.frame) -> \(frame)")
@@ -1176,6 +1240,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         poc4iLog("teardown", "begin reason=\(reason)")
+
+        // POC 4J-1: drop cursor confinement + global hotkeys first — the
+        // compositor rect they guard is about to disappear, and no event tap
+        // must survive the session.
+        eventTap.stop()
 
         // Capture first — its source display is about to disappear.
         screenCapture?.stop()

@@ -1,0 +1,232 @@
+//
+//  EventTapController.swift
+//  XrealPOC2
+//
+//  POC 4J-1 — daily-driver usability. One CGEventTap serving two features
+//  that both need the same one-time Accessibility (TCC) grant:
+//
+//   A. Cursor confinement — keep the pointer OUT of the compositor virtual
+//      display's rect. The compositor is invisible to the user (the glasses
+//      hardware-mirror it; there's no distinct screen to look at), so a
+//      cursor that wanders in is lost and, worse, windows dragged there
+//      land UNDER the shield-level render window where they can't be seen
+//      or retrieved. Direct user ask from the 4I wear-test: "limit the
+//      mouse it can't go there".
+//   B. Global hotkeys — resize (⌘⌥=/⌘⌥-), recenter (⌘⌥R), billboard (⌘⌥B)
+//      while ANY app has focus. The plain unmodified keys keep working when
+//      the AR app itself is focused (GameViewController's local monitor);
+//      this tap adds a system-wide path for when the user is working in
+//      Chrome on the content monitor and keystrokes would otherwise go
+//      there.
+//
+//  The tap is `.defaultTap` (it must MODIFY/SWALLOW events, so listen-only
+//  won't do) on the MAIN run loop — the callback therefore runs on the main
+//  thread, where CG queries and renderer calls are safe. It's created at
+//  attach (glasses live) and torn down on disconnect/quit so no zombie tap
+//  survives the session. If Accessibility is denied, `start()` logs and
+//  returns false; the caller must never block attach on it.
+
+import Cocoa
+import CoreGraphics
+
+/// The four controls exposed as global hotkeys. Mirrors the unmodified keys
+/// GameViewController already handles, so both paths drive the same renderer
+/// methods.
+enum HotkeyAction {
+    case scaleUp          // ⌘⌥=  (keyCode 24)
+    case scaleDown        // ⌘⌥-  (keyCode 27)
+    case recenter         // ⌘⌥R  (keyCode 15)
+    case toggleBillboard  // ⌘⌥B  (keyCode 11)
+}
+
+/// C-callable trampoline for CGEvent.tapCreate. Forwards to the controller
+/// instance handed in as `userInfo` (an unretained pointer — AppDelegate
+/// owns the controller for the life of the process).
+private func eventTapTrampoline(
+    proxy: CGEventTapProxy,
+    type: CGEventType,
+    event: CGEvent,
+    userInfo: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    guard let userInfo else { return Unmanaged.passUnretained(event) }
+    let controller = Unmanaged<EventTapController>.fromOpaque(userInfo).takeUnretainedValue()
+    return controller.handle(type: type, event: event)
+}
+
+final class EventTapController {
+
+    private var tap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+
+    /// The rect (CG global coordinates, top-left origin — the same space as
+    /// `CGDisplayBounds` and a mouse `CGEvent`'s `.location`) the cursor is
+    /// kept out of. `nil` disables confinement while leaving the hotkeys
+    /// live. AppDelegate refreshes this from the compositor's current bounds
+    /// on every park/reposition/guardian-settle, and clears it on teardown.
+    var forbiddenRect: CGRect?
+
+    /// Invoked on the main thread when a registered global hotkey fires.
+    var hotkeyHandler: ((HotkeyAction) -> Void)?
+
+    var isRunning: Bool { tap != nil }
+
+    // MARK: - Lifecycle
+
+    /// Create and enable the tap. Idempotent. Returns false (after logging)
+    /// if Accessibility isn't granted or the tap can't be created — the
+    /// caller degrades gracefully and never blocks attach.
+    @discardableResult
+    func start() -> Bool {
+        guard tap == nil else { return true }
+
+        // One-time Accessibility (TCC) grant. `.defaultTap` taps can't be
+        // created without it. Prompting is harmless when already trusted;
+        // when not, macOS shows the system dialog once and remembers the
+        // grant for this signed binary across launches.
+        let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        let trusted = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
+
+        let mask: CGEventMask =
+            (1 << CGEventType.mouseMoved.rawValue) |
+            (1 << CGEventType.leftMouseDragged.rawValue) |
+            (1 << CGEventType.rightMouseDragged.rawValue) |
+            (1 << CGEventType.otherMouseDragged.rawValue) |
+            (1 << CGEventType.keyDown.rawValue)
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        guard let newTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: eventTapTrampoline,
+            userInfo: refcon
+        ) else {
+            poc4jLog("tap", "*** CGEvent.tapCreate FAILED (Accessibility not granted, trusted=\(trusted)) " +
+                            "— cursor confinement + global hotkeys DISABLED. Grant in " +
+                            "System Settings › Privacy & Security › Accessibility, then relaunch. ***")
+            return false
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, newTap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: newTap, enable: true)
+        tap = newTap
+        runLoopSource = source
+        poc4jLog("tap", "event tap LIVE (trusted=\(trusted)) — cursor confinement + global hotkeys active")
+        return true
+    }
+
+    /// Disable, unhook, and release the tap. Idempotent. Clears the
+    /// forbidden rect so a stale confinement can't outlive the compositor.
+    func stop() {
+        guard let tap else { return }
+        CGEvent.tapEnable(tap: tap, enable: false)
+        if let runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+        }
+        CFMachPortInvalidate(tap)
+        self.tap = nil
+        self.runLoopSource = nil
+        forbiddenRect = nil
+        poc4jLog("tap", "event tap torn down")
+    }
+
+    // MARK: - Event handling (main thread)
+
+    fileprivate func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            // The system disables a tap whose callback ran too long, or on
+            // certain user input. Re-enable it so the features survive.
+            if let tap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+                poc4jLog("tap", "tap disabled (\(type == .tapDisabledByTimeout ? "timeout" : "userInput")) — re-enabled")
+            }
+            return Unmanaged.passUnretained(event)
+
+        case .keyDown:
+            if handleHotkey(event) { return nil } // swallow — don't let the focused app also see it
+            return Unmanaged.passUnretained(event)
+
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            if confineCursor(event) { return nil } // swallowed: we already warped the pointer out
+            return Unmanaged.passUnretained(event)
+
+        default:
+            return Unmanaged.passUnretained(event)
+        }
+    }
+
+    // MARK: - Task A: cursor confinement
+
+    /// If the event's location falls inside the forbidden rect, warp the
+    /// pointer to the nearest point just outside and report that we handled
+    /// it (caller swallows the event so the cursor never visibly enters).
+    /// The warp lands OUTSIDE the rect, so the event it generates can't
+    /// re-trigger this branch — no warp-fighting loop.
+    private func confineCursor(_ event: CGEvent) -> Bool {
+        guard let rect = forbiddenRect else { return false }
+        let loc = event.location // CG global, top-left origin — matches CGDisplayBounds
+        guard rect.contains(loc) else { return false }
+        let out = Self.nearestPointOutside(loc, rect: rect)
+        CGWarpMouseCursorPosition(out)
+        return true
+    }
+
+    /// Nearest point just outside `rect` from an interior point `p`: push out
+    /// along whichever edge is closest. A 1 pt margin keeps it off the
+    /// boundary. If the pushed-out point lands in empty display space, the
+    /// OS re-clamps the cursor to the nearest valid display — an acceptable
+    /// bounce for the far-corner-parked compositor.
+    static func nearestPointOutside(_ p: CGPoint, rect: CGRect) -> CGPoint {
+        let margin: CGFloat = 1
+        let dLeft = p.x - rect.minX
+        let dRight = rect.maxX - p.x
+        let dTop = p.y - rect.minY
+        let dBottom = rect.maxY - p.y
+        let minD = min(dLeft, dRight, dTop, dBottom)
+        var out = p
+        if minD == dLeft {
+            out.x = rect.minX - margin
+        } else if minD == dRight {
+            out.x = rect.maxX + margin
+        } else if minD == dTop {
+            out.y = rect.minY - margin
+        } else {
+            out.y = rect.maxY + margin
+        }
+        return out
+    }
+
+    // MARK: - Task B: global hotkeys
+
+    /// Match ⌘⌥ + {= - R B}. Returns true (swallow) only on an exact match;
+    /// any other key or modifier combo passes through untouched so we never
+    /// steal a plain keystroke from the focused app.
+    private func handleHotkey(_ event: CGEvent) -> Bool {
+        let flags = event.flags
+        // Require BOTH Command and Option, and reject Control/Shift so we
+        // only claim the exact ⌘⌥ combo (leaving ⌘⌥⇧ etc. to other apps).
+        guard flags.contains(.maskCommand), flags.contains(.maskAlternate),
+              flags.intersection([.maskControl, .maskShift]).isEmpty else {
+            return false
+        }
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        let action: HotkeyAction
+        switch keyCode {
+        case 24: action = .scaleUp         // =
+        case 27: action = .scaleDown       // -
+        case 15: action = .recenter        // R
+        case 11: action = .toggleBillboard // B
+        default: return false
+        }
+        // Already on the main thread (tap is on the main run loop), but hop
+        // async so the renderer work never stretches the tap callback toward
+        // the disable-by-timeout threshold.
+        let handler = hotkeyHandler
+        DispatchQueue.main.async { handler?(action) }
+        poc4jLog("hotkey", "⌘⌥ keyCode=\(keyCode) -> \(action) (swallowed)")
+        return true
+    }
+}
