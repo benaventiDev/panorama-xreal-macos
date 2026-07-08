@@ -248,6 +248,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // can change (park / reposition / guardian settle).
     private let eventTap = EventTapController()
 
+    // POC 4J-3a: the single command layer every input surface dispatches into
+    // (global hotkeys, in-app keys, menu-bar items). Created at launch.
+    private(set) var commands: AppCommands!
+
+    // POC 4J-3a: the menu-bar status item + menu. The daily surface (design
+    // reference §B2). Live-updates from the attach state machine.
+    private var menuBar: MenuBarController?
+
+    // POC 4J-3a: placeholder Settings window (4J-3b fills it). Held so it isn't
+    // deallocated while open.
+    private var settingsWindow: NSWindow?
+
+    // POC 4J-3a Move Mode. While active the mouse is captured (decoupled from
+    // the cursor) and drives the selected monitor; the renderer draws an
+    // intensified border. MUST be released on every exit path — a stuck
+    // captured mouse is a system-hostage bug, so exitMoveMode is idempotent and
+    // called from teardown/quit as well as the explicit toggles.
+    private var moveModeActive = false
+    /// Pointer sensitivity: world metres per point of captured mouse motion.
+    private let moveModeMetersPerPoint: Float = 0.0016
+
     // Attach state-machine latches. virtualsParked: the post-creation
     // normalization/parking transaction ran (26.5 hijacks the Samsung into
     // mirroring every new virtual — probe unplanned finding). mirrorConfigured:
@@ -319,6 +340,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private let imuRetryMax = 10
     private let imuRetryInterval: TimeInterval = 0.5
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // POC 4J-3a: run as a menu-bar agent — no Dock icon, no app-switcher
+        // entry (the LSUIElement behavior). Set at runtime in willFinishLaunching
+        // (before the Dock would show an icon) so no edit to the generated
+        // Info.plist build settings is needed. The menu-bar status item is the
+        // app's face from here on.
+        NSApp.setActivationPolicy(.accessory)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Diagnostic: disable stdout buffering so prints flush immediately.
         // When Xcode runs the app, stdout can be block-buffered, hiding
@@ -326,12 +356,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         setbuf(stdout, nil)
         pocLog("applicationDidFinishLaunching")
 
-        // POC 4J-1: route global hotkeys to the same renderer methods the
-        // in-app keyDown monitor uses. The tap itself is started later, once
-        // the mirror path is live (see buildRenderWindow).
+        // POC 4J-3a: the command layer — every input surface (global hotkeys,
+        // in-app keys, menu-bar items) dispatches into this one place.
+        commands = AppCommands(app: self)
+
+        // POC 4J-1/4J-3a: route global hotkeys through the command layer. The
+        // tap itself is started later, once the mirror path is live (see
+        // buildRenderWindow). Move Mode's captured mouse/scroll/plain-key input
+        // routes through the same command layer.
         eventTap.hotkeyHandler = { [weak self] action in
             self?.handleGlobalHotkey(action)
         }
+        eventTap.moveDeltaHandler = { [weak self] dx, dy in
+            guard let self else { return }
+            let k = self.moveModeMetersPerPoint
+            // Pointer: +x right, +y DOWN (screen space). Wall: +y UP → negate.
+            self.commands.moveSelected(dx: Float(dx) * k, dy: Float(-dy) * k)
+        }
+        eventTap.scrollHandler = { [weak self] delta in
+            guard let self else { return }
+            let clamped = max(-3.0, min(3.0, delta))
+            self.commands.resizeSelectedContinuous(Float(1.0 + clamped * 0.03))
+        }
+        eventTap.moveModeKeyHandler = { [weak self] key in
+            self?.handleMoveModeKey(key)
+        }
+
+        // POC 4J-3a: the menu-bar status item — the daily surface. Present from
+        // launch (LSUIElement app, no Dock icon); its state live-updates as the
+        // attach state machine changes (see refreshMenuState()).
+        menuBar = MenuBarController(commands: commands, app: self)
 
         // POC 4J-2: load the saved arrangement (or fall back to a default
         // side-by-side layout) BEFORE attach so the virtual-display count and
@@ -409,33 +463,42 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// (virtuals + parking + mirror + render window) is up — probe 4 rule:
     /// all topology work strictly before any capture.
     private func startContentCaptures() {
+        // Self-limiting: only starts streams for content displays that don't yet
+        // have one (screenCaptures is append-aligned 1:1 with contentDisplays,
+        // and we only add/remove at the tail). Safe to call repeatedly — the
+        // first attach starts all of them; a menu-bar "Add Monitor" starts just
+        // the new one.
+        for (i, vd) in contentDisplays.enumerated() where i >= screenCaptures.count {
+            startCapture(for: vd, monitorIndex: i + 1)
+        }
+    }
+
+    /// Wire ONE SCK stream into the renderer for a single content display.
+    private func startCapture(for vd: CGVirtualDisplay, monitorIndex index: Int) {
         guard let renderer = currentGameViewController?.renderer else {
             poc4iLog("capture", "skipped — renderer not available")
             return
         }
-        for (i, vd) in contentDisplays.enumerated() {
-            let index = i + 1
-            let label = "Monitor \(index)"
-            let displayID = vd.displayID
-            do {
-                let capture = try ScreenCapture(device: renderer.device)
-                screenCaptures.append(capture)
-                renderer.attachCapture(capture, toMonitorIndex: index)
-                // start() is async (TCC checks, SCK enumeration). On failure
-                // the renderer keeps the POC 4A test image for that monitor —
-                // the app stays functional.
-                Task {
-                    do {
-                        try await capture.start(contentDisplayID: displayID,
-                                                captureScale: contentCaptureScale, label: label)
-                    } catch {
-                        poc4iLog("capture", "[\(label)] SCK start FAILED: \(error.localizedDescription)")
-                    }
+        let label = "Monitor \(index)"
+        let displayID = vd.displayID
+        do {
+            let capture = try ScreenCapture(device: renderer.device)
+            screenCaptures.append(capture)
+            renderer.attachCapture(capture, toMonitorIndex: index)
+            // start() is async (TCC checks, SCK enumeration). On failure the
+            // renderer keeps the POC 4A test image for that monitor — the app
+            // stays functional.
+            Task {
+                do {
+                    try await capture.start(contentDisplayID: displayID,
+                                            captureScale: contentCaptureScale, label: label)
+                } catch {
+                    poc4iLog("capture", "[\(label)] SCK start FAILED: \(error.localizedDescription)")
                 }
-                poc4iLog("capture", "[\(label)] SCK start dispatched — target content display id=\(displayID)")
-            } catch {
-                poc4iLog("capture", "[\(label)] SCK init FAILED: \(error.localizedDescription)")
             }
+            poc4iLog("capture", "[\(label)] SCK start dispatched — target content display id=\(displayID)")
+        } catch {
+            poc4iLog("capture", "[\(label)] SCK init FAILED: \(error.localizedDescription)")
         }
     }
 
@@ -1541,6 +1604,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // is denied; never blocks attach.
         updateForbiddenRect()
         eventTap.start()
+
+        // POC 4J-3a: mirror path is live — refresh the menu bar (status line +
+        // enabled actions) now that the glasses are attached.
+        refreshMenuState()
     }
 
     /// POC 4J-1 — refresh the cursor-confinement rect from the compositor's
@@ -1559,23 +1626,242 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// POC 4J-1 — drive a global hotkey through the same renderer methods the
-    /// in-app keyDown monitor uses (GameViewController.handleKeyDown).
+    /// The renderer of the currently-hosted GameViewController, or nil if the
+    /// view isn't up yet. The command layer resolves it through here.
+    var activeRenderer: Renderer? { currentGameViewController?.renderer }
+
+    /// POC 4J-1/4J-3a — a global hotkey is now a THIN dispatch into the single
+    /// command layer (AppCommands), shared with the in-app keys and the menu.
     private func handleGlobalHotkey(_ action: HotkeyAction) {
-        guard let renderer = currentGameViewController?.renderer else {
-            poc4jLog("hotkey", "\(action) ignored — renderer not available")
+        switch action {
+        case .scaleUp:              commands.resize(up: true)
+        case .scaleDown:            commands.resize(up: false)
+        case .recenterWall:         commands.recenterWall()
+        case .toggleBillboard:      commands.toggleBillboard()
+        case .toggleMoveMode:       commands.toggleMoveMode()
+        case .selectMonitor(let n): commands.selectMonitor(n)
+        case .nudge(let dx, let dy, let coarse):
+            commands.nudge(dx: dx, dy: dy, coarse: coarse)
+        }
+    }
+
+    /// POC 4J-3a — a captured plain-key control fired while Move Mode is active.
+    private func handleMoveModeKey(_ key: MoveModeKey) {
+        switch key {
+        case .nudge(let dx, let dy): commands.nudge(dx: dx, dy: dy, coarse: false)
+        case .selectMonitor(let n):  commands.selectMonitor(n)
+        case .resize(let up):        commands.resize(up: up)
+        case .exit:                  exitMoveMode()
+        }
+    }
+
+    // MARK: - POC 4J-3a Move Mode
+
+    /// Toggle Move Mode (⌘⌥M or the menu). Enters only when the mirror path is
+    /// live — there's nothing to place otherwise.
+    func toggleMoveMode() {
+        moveModeActive ? exitMoveMode() : enterMoveMode()
+    }
+
+    private func enterMoveMode() {
+        guard !moveModeActive else { return }
+        guard mirrorConfigured, renderWindow != nil, let renderer = activeRenderer else {
+            poc4jLog("move", "enter Move Mode ignored — mirror path not live")
             return
         }
-        switch action {
-        case .scaleUp:         renderer.adjustSelectedScale(by: 1.1)
-        case .scaleDown:       renderer.adjustSelectedScale(by: 0.9)
-        case .recenter:        renderer.recenter()
-        case .toggleBillboard: renderer.toggleBillboardMode()
-        case .selectMonitor(let n): renderer.selectMonitor(n)
-        case .nudge(let dx, let dy, let coarse):
-            let step: Float = coarse ? 0.25 : 0.05
-            renderer.nudgeSelected(by: SIMD3(Float(dx) * step, Float(dy) * step, 0))
+        moveModeActive = true
+        eventTap.moveModeActive = true
+        renderer.moveModeActive = true
+        // Capture the pointer: decouple the hardware cursor from mouse motion
+        // (motion still arrives as deltas via the tap) and hide it, so the
+        // cursor can't wander the desktops behind the AR view while dragging.
+        CGAssociateMouseAndMouseCursorPosition(0)
+        CGDisplayHideCursor(CGMainDisplayID())
+        poc4jLog("move", "Move Mode ON — monitor \(renderer.selectedIndex) selected, mouse captured")
+        refreshMenuState()
+    }
+
+    /// Exit Move Mode and RELEASE the mouse. Idempotent and safe to call from
+    /// any exit path (toggle, Esc, detach, teardown, quit). A stuck captured
+    /// mouse would be a system-hostage bug, so the cursor re-association and
+    /// un-hide run unconditionally whenever we were in the mode.
+    func exitMoveMode() {
+        guard moveModeActive else { return }
+        moveModeActive = false
+        eventTap.moveModeActive = false
+        activeRenderer?.moveModeActive = false
+        CGAssociateMouseAndMouseCursorPosition(1)
+        CGDisplayShowCursor(CGMainDisplayID())
+        poc4jLog("move", "Move Mode OFF — mouse released")
+        refreshMenuState()
+    }
+
+    // MARK: - POC 4J-3a add / remove monitor (menu-bar)
+
+    /// Bring a monitor up at runtime (menu-bar "Add Monitor"). Creates one more
+    /// content virtual display, adds its quad + SCK stream WITHOUT disturbing
+    /// the existing monitors, and re-parks so the new desktop rect + AR origin
+    /// are saved. Capped at maxMonitors; no-op unless the mirror path is live.
+    func addMonitor() {
+        guard mirrorConfigured, compositorDisplay != nil else {
+            poc4jLog("config", "add monitor ignored — mirror path not live")
+            return
         }
+        guard contentDisplays.count < maxMonitors else {
+            poc4jLog("config", "add monitor ignored — already at max (\(maxMonitors))")
+            return
+        }
+        let index = contentDisplays.count + 1
+        // Make sure the arrangement carries a config (default slot) for the new
+        // monitor before we park + place it.
+        ensureArrangementCovers(count: index)
+        let cfg = arrangement.monitors.first { $0.index == index }
+        let wPts = cfg?.widthPoints ?? defaultMonitorWidthPoints
+        let hPts = cfg?.heightPoints ?? defaultMonitorHeightPoints
+        let mmH = 335.0
+        let mmW = mmH * Double(wPts) / Double(hPts)
+        guard let vd = makeVirtualDisplay(
+            name: "Xreal Monitor \(index)", productID: contentProductID,
+            serialNum: contentSerial(forIndex: index),
+            widthPoints: UInt32(wPts), heightPoints: UInt32(hPts), hiDPI: true,
+            sizeInMillimeters: CGSize(width: mmW, height: mmH)
+        ) else {
+            poc4jLog("config", "add monitor #\(index) creation FAILED")
+            return
+        }
+        contentDisplays.append(vd)
+        targetMonitorCount = contentDisplays.count
+        poc4iLog("topology", "add monitor #\(index) created id=\(vd.displayID)")
+
+        // Add the quad (existing monitors' positions + textures untouched) and
+        // start just this monitor's stream.
+        activeRenderer?.addMonitor(
+            index: index, aspect: Float(wPts) / Float(hPts),
+            position: SIMD3<Float>(cfg?.x ?? 0, cfg?.y ?? 0, cfg?.z ?? wallDepth),
+            scale: cfg?.scale ?? 1.0)
+        startContentCaptures()   // self-limiting: starts only the new stream
+
+        // Re-park (restores/parks the new display; existing ones keep their
+        // origins). virtualsParked=false + a gate so the just-created display
+        // has time to register before CGConfigureDisplayOrigin (rc=1001 else).
+        virtualsParked = false
+        parkAttempts = 0
+        advanceTopologyGate(by: 0.6)
+
+        scheduleArrangementSave()
+        refreshMenuState()
+    }
+
+    /// Drop the highest-index monitor at runtime (menu-bar "Remove Monitor").
+    /// Stops its stream, removes its quad, releases the virtual display, and
+    /// persists the smaller count. Never drops below one monitor.
+    func removeMonitor() {
+        guard contentDisplays.count > 1 else {
+            poc4jLog("config", "remove monitor ignored — at minimum (1)")
+            return
+        }
+        let index = contentDisplays.count   // remove the last
+        if let cap = screenCaptures.last {
+            cap.stop()
+            screenCaptures.removeLast()
+        }
+        activeRenderer?.removeMonitor(index: index)
+        // Probe 10 sharp edge: the ref IS the display's lifetime — drop it in an
+        // autoreleasepool so it's released promptly.
+        autoreleasepool {
+            _ = contentDisplays.removeLast()
+        }
+        targetMonitorCount = contentDisplays.count
+        poc4iLog("topology", "removed monitor #\(index) (now \(contentDisplays.count))")
+
+        scheduleArrangementSave()   // rebuilds arrangement at the new count
+        updateForbiddenRect()
+        refreshMenuState()
+    }
+
+    /// Step the monitor count to exactly `count` (menu slot click). Adds or
+    /// removes one at a time via the machinery above; clamped to 1…maxMonitors.
+    func setMonitorCount(_ count: Int) {
+        let target = min(maxMonitors, max(1, count))
+        while contentDisplays.count < target { addMonitor() }
+        while contentDisplays.count > target { removeMonitor() }
+    }
+
+    /// Reconcile `arrangement` up to at least `count` monitors, filling any new
+    /// slot from the default layout (unparked → parks side-by-side on attach).
+    private func ensureArrangementCovers(count: Int) {
+        guard arrangement.monitors.count < count
+                || !(1...count).allSatisfy({ i in arrangement.monitors.contains { $0.index == i } })
+        else { return }
+        arrangement = normalizedArrangement(arrangement, count: count)
+    }
+
+    // MARK: - POC 4J-3a menu-bar state
+
+    /// A snapshot of everything the menu-bar menu renders. Recomputed on every
+    /// refresh (state change) and every menu open.
+    struct MenuState {
+        var glassesConnected: Bool
+        var attached: Bool
+        var monitorCount: Int
+        var maxMonitors: Int
+        var moveModeActive: Bool
+        var billboardFull: Bool
+        var statusText: String
+    }
+
+    var menuState: MenuState {
+        let attached = renderWindow != nil && mirrorConfigured
+        let connected = imu != nil || attached
+        let count = contentDisplays.isEmpty ? targetMonitorCount : contentDisplays.count
+        let status: String
+        if attached {
+            status = "Connected · \(count) monitor\(count == 1 ? "" : "s")"
+        } else if connected {
+            status = "Glasses detected — connecting…"
+        } else {
+            status = "Glasses not detected"
+        }
+        return MenuState(
+            glassesConnected: connected,
+            attached: attached,
+            monitorCount: count,
+            maxMonitors: maxMonitors,
+            moveModeActive: moveModeActive,
+            billboardFull: activeRenderer.map { !$0.isBillboardYawOnly } ?? false,
+            statusText: status)
+    }
+
+    /// Push current state into the menu-bar menu + icon. Called from the attach
+    /// state machine (mirror LIVE / teardown), Move Mode toggles, billboard
+    /// toggle, and monitor add/remove so the menu is always live.
+    func refreshMenuState() {
+        menuBar?.refresh()
+    }
+
+    /// Open the placeholder Settings window (4J-3b fills it with the real
+    /// tabbed panel). Brings the app forward so the window is visible.
+    func openSettings() {
+        if settingsWindow == nil {
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 460, height: 300),
+                styleMask: [.titled, .closable, .miniaturizable],
+                backing: .buffered, defer: false)
+            window.title = "XrealPOC2 Settings"
+            window.isReleasedWhenClosed = false
+            window.center()
+            let label = NSTextField(labelWithString:
+                "Settings — coming in POC 4J-3b.\n\nThe native tabbed panel (Displays · Layouts · " +
+                "Tracking · Quality) is the next session.\nFor now everything lives in the menu bar " +
+                "and the ⌘⌥ hotkeys.")
+            label.alignment = .center
+            label.frame = NSRect(x: 20, y: 20, width: 420, height: 260)
+            label.maximumNumberOfLines = 0
+            window.contentView?.addSubview(label)
+            settingsWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
     /// Re-assert the render window's frame from the compositor's CURRENT
@@ -1609,6 +1895,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         poc4iLog("teardown", "begin reason=\(reason)")
+
+        // POC 4J-3a: exit Move Mode FIRST — releasing the captured mouse is the
+        // one thing that must never be skipped on any teardown path (unplug,
+        // quit, disconnect). Idempotent; a no-op if we weren't in the mode.
+        exitMoveMode()
 
         // POC 4J-2: flush the arrangement synchronously before anything is
         // released, so the user's last nudge/resize survives quit/unplug even
@@ -1670,6 +1961,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             compositorDisplay = nil
         }
         poc4iLog("teardown", "\(targetMonitorCount) content + compositor virtual displays released")
+
+        // POC 4J-3a: reflect the detached state in the menu bar.
+        refreshMenuState()
     }
 
     // MARK: - PACE-1 companion
