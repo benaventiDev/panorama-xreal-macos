@@ -39,16 +39,18 @@ class Renderer: NSObject, MTKViewDelegate {
     private let minQuadZ: Float = -0.3  // closest allowed (negative = in front of camera)
 
     // POC 4E — uniform aspect-preserving scale applied via a scale matrix
-    // in the model. The vertex buffer keeps the original 0.8 m × 0.45 m
-    // (16:9) geometry; multiplying by S(s) grows/shrinks the quad around
-    // its local origin without disturbing the world-space anchor in
-    // `quadWorldPosition`. Bounds chosen for the wear-test design space:
-    // 0.25× ≈ 0.2 m wide (smallest still-readable size), 10.0× = 8 m wide
-    // (a "fills your FoV" giant monitor).
+    // in the model. The vertex buffer keeps the base 1.6 m × 0.45 m (32:9)
+    // geometry — matched to the "Xreal Monitor 1" content display's
+    // 5120×1440 aspect so captured text isn't distorted (POC 4I; a 16:9
+    // quad would squash it 2× horizontally). Multiplying by S(s)
+    // grows/shrinks the quad around its local origin without disturbing
+    // the world-space anchor in `quadWorldPosition`. Bounds: 0.25× ≈ 0.4 m
+    // wide (smallest still-readable size), 10.0× = 16 m wide (a "fills
+    // your FoV" giant monitor).
     private var quadScale: Float = 1.0
     private let minQuadScale: Float = 0.25
     private let maxQuadScale: Float = 10.0
-    private let baseQuadWidth: Float = 0.8
+    private let baseQuadWidth: Float = 1.6
     private let baseQuadHeight: Float = 0.45
 
     // POC 4E — billboard mode. `.full` is the POC 4D behavior
@@ -131,10 +133,10 @@ class Renderer: NSObject, MTKViewDelegate {
             return nil
         }
 
-        // 16:9 quad in local space, centered at origin. World placement is
-        // applied via a translation matrix in draw(in:) so the user can
-        // move it with the arrow keys.
-        let halfW: Float = 0.4   // 0.8 m wide
+        // 32:9 quad in local space (the content monitor's aspect), centered
+        // at origin. World placement is applied via a translation matrix in
+        // draw(in:) so the user can move it with the arrow keys.
+        let halfW: Float = 0.8   // 1.6 m wide
         let halfH: Float = 0.225 // 0.45 m tall
         let positions: [SIMD4<Float>] = [
             SIMD4(-halfW, -halfH, 0, 1), SIMD4( halfW, -halfH, 0, 1), SIMD4( halfW,  halfH, 0, 1),

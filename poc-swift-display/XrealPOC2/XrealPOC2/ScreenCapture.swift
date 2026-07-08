@@ -2,11 +2,17 @@
 //  ScreenCapture.swift
 //  XrealPOC2
 //
-//  POC 4B — Live ScreenCaptureKit capture of the main display, exposed
-//  to the renderer as an MTLTexture that updates per frame. The renderer
-//  binds the latest texture into the fragment shader's slot 0 each draw;
-//  if capture hasn't produced a frame yet (or permission is denied), the
-//  renderer falls back to the POC 4A static test image.
+//  POC 4B — Live ScreenCaptureKit capture exposed to the renderer as an
+//  MTLTexture that updates per frame. The renderer binds the latest
+//  texture into the fragment shader's slot 0 each draw; if capture hasn't
+//  produced a frame yet (or permission is denied), the renderer falls
+//  back to the POC 4A static test image.
+//
+//  POC 4I — the capture target is the "Xreal Monitor 1" content virtual
+//  display (not the main display), at native pixels: the content display
+//  is 5120×1440 HiDPI, so the stream is configured for the full
+//  10240×2880 backing store (AV-4/H4 — text sharpness is the whole point
+//  of the big virtual monitor).
 //
 
 import Foundation
@@ -31,6 +37,14 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
     private var _cvTexture: CVMetalTexture?
     private var _mtlTexture: MTLTexture?
     private var _frameCount: Int = 0
+
+    // POC 4I — expected frame size (content display's native pixels), used
+    // to verify SCK routed the stream to the right display on the first
+    // frame. FB17797423 (streams delivering another display's content with
+    // multiple virtual displays live) did not reproduce on 26.5, but this
+    // is the re-check in the real two-virtual config.
+    private var expectedWidth = 0
+    private var expectedHeight = 0
 
     init(device: MTLDevice) throws {
         self.device = device
@@ -63,43 +77,57 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         return _mtlTexture
     }
 
-    /// Begin capturing the main display. Asynchronous: returns once the
-    /// stream has started (or throws if it can't). First call on a fresh
-    /// install triggers the macOS Screen Recording permission prompt.
-    func start() async throws {
+    /// Begin capturing the content virtual display. Asynchronous: returns
+    /// once the stream has started (or throws if it can't). First call on
+    /// a fresh install triggers the macOS Screen Recording permission
+    /// prompt.
+    func start(contentDisplayID: CGDirectDisplayID) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(
             false,
             onScreenWindowsOnly: false
         )
 
-        guard let mainDisplay = content.displays.first(where: {
-            $0.displayID == CGMainDisplayID()
-        }) ?? content.displays.first else {
+        // POC 4I routing evidence: with the mirror live, the glasses must
+        // be ABSENT from this list and both virtuals present (probe 5).
+        let inventory = content.displays
+            .map { "\($0.displayID)(\($0.width)x\($0.height))" }
+            .joined(separator: " ")
+        poc4iLog("capture", "SCK displays: [\(inventory)] — targeting id=\(contentDisplayID)")
+
+        guard let target = content.displays.first(where: {
+            $0.displayID == contentDisplayID
+        }) else {
             throw NSError(
                 domain: "ScreenCapture",
                 code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "No displays available"]
+                userInfo: [NSLocalizedDescriptionKey:
+                    "Content display id=\(contentDisplayID) not in SCK enumeration"]
             )
         }
 
-        // Belt-and-suspenders: our window lives on the 3840x1080 glasses
-        // display, the capture targets the main (laptop) display — so the
+        // Belt-and-suspenders: our render window lives on the compositor
+        // virtual, the capture targets the content virtual — so the
         // recursion case shouldn't physically happen. Excluding our app
-        // anyway costs nothing and protects against single-display debug
-        // sessions.
+        // anyway costs nothing.
         let ourApps = content.applications.filter {
             $0.bundleIdentifier == Bundle.main.bundleIdentifier
         }
 
         let filter = SCContentFilter(
-            display: mainDisplay,
+            display: target,
             excludingApplications: ourApps,
             exceptingWindows: []
         )
 
+        // SCDisplay reports logical points; the content display is HiDPI
+        // (scale 2), so request 2× to capture the native backing store
+        // (probe 3: cfg at logical size delivers logical pixels — the AV-4
+        // Retina question, resolved here in favor of native).
         let config = SCStreamConfiguration()
-        config.width = mainDisplay.width
-        config.height = mainDisplay.height
+        config.width = target.width * 2
+        config.height = target.height * 2
+        expectedWidth = config.width
+        expectedHeight = config.height
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         config.queueDepth = 5
@@ -114,7 +142,21 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         )
         try await stream.startCapture()
         self.stream = stream
-        print("SCStream started — capturing display \(mainDisplay.displayID) at \(mainDisplay.width)x\(mainDisplay.height)")
+        poc4iLog("capture", "SCStream started — display \(target.displayID) " +
+            "(\(target.width)x\(target.height) points) at \(config.width)x\(config.height) px")
+    }
+
+    /// Stop the stream (mirror-architecture teardown — the source display
+    /// is about to be released). Fire-and-forget: the stream object is
+    /// dropped immediately; the completion only logs.
+    func stop() {
+        guard let stream = stream else { return }
+        self.stream = nil
+        stream.stopCapture { error in
+            if let error {
+                pocPrint("SCStream stop error: \(error.localizedDescription)")
+            }
+        }
     }
 
     // MARK: - SCStreamOutput
@@ -161,6 +203,18 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         _frameCount += 1
         let count = _frameCount
         lock.unlock()
+
+        // POC 4I — first-frame routing verification (FB17797423 re-check
+        // with two virtual displays live): the buffer must be the content
+        // display's native size, not another display's.
+        if count == 1 {
+            if width == expectedWidth && height == expectedHeight {
+                poc4iLog("capture", "routing OK — first frame \(width)x\(height) matches content display")
+            } else {
+                poc4iLog("capture", "routing MISMATCH (FB17797423?) — first frame " +
+                    "\(width)x\(height), expected \(expectedWidth)x\(expectedHeight)")
+            }
+        }
 
         // Heartbeat at roughly 1 Hz so the console shows liveness without
         // spamming. Assumes ~60 fps capture; the print is cheap.
