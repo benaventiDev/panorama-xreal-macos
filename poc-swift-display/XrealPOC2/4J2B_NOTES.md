@@ -3,8 +3,19 @@
 Date: 2026-07-07. Base commit `4cb02ba` (4J-2 merged). Branch:
 `poc-4j2b-macos-arrangement`.
 
-Status: **Implemented, builds clean. Awaiting wear-test (criterion 1 gates
-merge).**
+Status: **DONE — wear-test PASSED criteria 1–4 (user-confirmed 2026-07-07:
+"I cant belive it it worked", "it still works" after unplug/replug, first-run
+"side by side like the initial setting", layout restored "back as before").
+Criterion 5 informally covered (in use all session). Merged to main.**
+
+### First-run test operational note
+
+The world-side AR layout and the macOS desktop origins share ONE file
+(`arrangement.json`). Renaming it away for the first-run test therefore resets
+BOTH sides to default — the glasses show the default wall too, not just System
+Settings. That's correct, not a regression. Restoring the file brings both
+back. (Surfaced during the wear-test: user saw the glasses on default during
+criterion 3 and flagged it; confirmed expected.)
 
 ## Problem (user-reported after 4J-2)
 
@@ -97,11 +108,11 @@ teardown/quit persists whichever was latest.
 
 | # | Criterion | Result | Notes |
 |---|---|---|---|
-| 1 | Arrange in System Settings → quit → relaunch → desktop arrangement identical, zero manual fixes (+ unplug/replug) | PENDING | user verdict verbatim |
-| 2 | Rearrange mid-session → quit → relaunch → NEW arrangement restored | PENDING | |
-| 3 | First-run: delete/rename `arrangement.json` → monitors park side-by-side as today | PENDING | |
-| 4 | Scramble replay still corrected by guardian, does NOT pollute saved origins (check `arrangement.json` after a replug cycle) | PENDING | |
-| 5 | No regression: AR memory, cursor confinement (compositor still corner-parked/non-adjacent), window dragging onto each monitor | PENDING | |
+| 1 | Arrange in System Settings → quit → relaunch → desktop arrangement identical, zero manual fixes (+ unplug/replug) | **PASS** | *"I cant belive it it worked the system settings is the same as I left it."* Relaunch log: `loaded arrangement (v2)` + 3× `RESTORE desktop origin` rc=0. Unplug/replug: *"it still works"* — teardown, guardian fired 3× on the scramble replay, then 3× `RESTORE desktop origin` rc=0 on fresh display IDs. |
+| 2 | Rearrange mid-session → quit → relaunch → NEW arrangement restored | **PASS** | Live drag captured incrementally (`saved macOS desktop origins (user rearrange ...)` trail ending at −3862,1440 / −2560,0 / −5120,0), then restored exactly on relaunch. |
+| 3 | First-run: delete/rename `arrangement.json` → monitors park side-by-side as today | **PASS** | Renamed the file away, relaunched: *"both in the lense and in settings are side by side like the initial setting."* Log: `no saved arrangement — using defaults` + plain side-by-side `park: content` origins, no `RESTORE`. |
+| 4 | Scramble replay still corrected by guardian, does NOT pollute saved origins (check `arrangement.json` after a replug cycle) | **PASS** | After the replug cycle (guardian fixed mirrorSlaves/staleModes 3×), `arrangement.json` was byte-for-byte unchanged — no `user rearrange` capture fired during the scramble. |
+| 5 | No regression: AR memory, cursor confinement (compositor still corner-parked/non-adjacent), window dragging onto each monitor | INFORMAL PASS | In use throughout the multi-relaunch/replug session — AR arrangement restored every time, compositor still corner-parked (offset Y in the restore/park paths), no cursor or drag anomalies reported. |
 
 Log: `/tmp/XrealPOC2.log`. New `POC4J[config]` lines: `saved macOS desktop
 origins (...)`, `RESTORE desktop origin`, overlap-clamp fallbacks, and the
