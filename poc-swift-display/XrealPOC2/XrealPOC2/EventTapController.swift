@@ -29,14 +29,18 @@
 import Cocoa
 import CoreGraphics
 
-/// The four controls exposed as global hotkeys. Mirrors the unmodified keys
+/// The controls exposed as global hotkeys. Mirrors the unmodified keys
 /// GameViewController already handles, so both paths drive the same renderer
-/// methods.
+/// methods. POC 4J-2 added monitor selection (⌘⌥1/2/3) and on-wall nudging
+/// (⌘⌥arrows, ⌘⌥⇧arrows for coarse steps); resize/recenter/billboard act on
+/// the selected monitor / the whole wall as before.
 enum HotkeyAction {
-    case scaleUp          // ⌘⌥=  (keyCode 24)
-    case scaleDown        // ⌘⌥-  (keyCode 27)
-    case recenter         // ⌘⌥R  (keyCode 15)
-    case toggleBillboard  // ⌘⌥B  (keyCode 11)
+    case scaleUp                       // ⌘⌥=  (keyCode 24)
+    case scaleDown                     // ⌘⌥-  (keyCode 27)
+    case recenter                      // ⌘⌥R  (keyCode 15) — global head recenter
+    case toggleBillboard               // ⌘⌥B  (keyCode 11)
+    case selectMonitor(Int)            // ⌘⌥1/2/3
+    case nudge(dx: Int, dy: Int, coarse: Bool) // ⌘⌥arrows (+⇧ = coarse)
 }
 
 /// C-callable trampoline for CGEvent.tapCreate. Forwards to the controller
@@ -201,24 +205,37 @@ final class EventTapController {
 
     // MARK: - Task B: global hotkeys
 
-    /// Match ⌘⌥ + {= - R B}. Returns true (swallow) only on an exact match;
-    /// any other key or modifier combo passes through untouched so we never
-    /// steal a plain keystroke from the focused app.
+    /// Match ⌘⌥ + {= - R B 1 2 3 arrows}. Returns true (swallow) only on an
+    /// exact match; any other key or modifier combo passes through untouched
+    /// so we never steal a plain keystroke from the focused app. Shift is
+    /// allowed ONLY for the arrow keys (coarse nudge); for every other key a
+    /// Shift rejects the match, leaving ⌘⌥⇧<key> free for other apps.
     private func handleHotkey(_ event: CGEvent) -> Bool {
         let flags = event.flags
-        // Require BOTH Command and Option, and reject Control/Shift so we
-        // only claim the exact ⌘⌥ combo (leaving ⌘⌥⇧ etc. to other apps).
+        // Require BOTH Command and Option, and reject Control (which would be
+        // a different combo). Shift is handled per-key below.
         guard flags.contains(.maskCommand), flags.contains(.maskAlternate),
-              flags.intersection([.maskControl, .maskShift]).isEmpty else {
+              !flags.contains(.maskControl) else {
             return false
         }
+        let shift = flags.contains(.maskShift)
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+
         let action: HotkeyAction
         switch keyCode {
-        case 24: action = .scaleUp         // =
-        case 27: action = .scaleDown       // -
-        case 15: action = .recenter        // R
-        case 11: action = .toggleBillboard // B
+        // Arrow keys: on-wall nudge; Shift = coarse step.
+        case 123: action = .nudge(dx: -1, dy: 0, coarse: shift) // ←
+        case 124: action = .nudge(dx: 1, dy: 0, coarse: shift)  // →
+        case 125: action = .nudge(dx: 0, dy: -1, coarse: shift) // ↓
+        case 126: action = .nudge(dx: 0, dy: 1, coarse: shift)  // ↑
+        // Everything else rejects Shift so ⌘⌥⇧<key> passes through.
+        case 24 where !shift: action = .scaleUp         // =
+        case 27 where !shift: action = .scaleDown       // -
+        case 15 where !shift: action = .recenter        // R
+        case 11 where !shift: action = .toggleBillboard // B
+        case 18 where !shift: action = .selectMonitor(1) // 1
+        case 19 where !shift: action = .selectMonitor(2) // 2
+        case 20 where !shift: action = .selectMonitor(3) // 3
         default: return false
         }
         // Already on the main thread (tap is on the main run loop), but hop
@@ -226,7 +243,7 @@ final class EventTapController {
         // the disable-by-timeout threshold.
         let handler = hotkeyHandler
         DispatchQueue.main.async { handler?(action) }
-        poc4jLog("hotkey", "⌘⌥ keyCode=\(keyCode) -> \(action) (swallowed)")
+        poc4jLog("hotkey", "⌘⌥\(shift ? "⇧" : "") keyCode=\(keyCode) -> \(action) (swallowed)")
         return true
     }
 }
