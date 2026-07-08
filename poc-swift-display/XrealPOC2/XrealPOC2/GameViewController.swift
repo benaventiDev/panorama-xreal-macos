@@ -191,29 +191,38 @@ class GameViewController: NSViewController, MTKViewDelegate {
         case 15:       // R — recenter head tracking
             renderer.recenter()
             return nil
-        case 123:      // ← — move quad 5 cm left
-            renderer.adjustQuadPosition(by: SIMD3(-0.05, 0, 0))
+        case 123:      // ← — move selected monitor 5 cm left
+            renderer.nudgeSelected(by: SIMD3(-0.05, 0, 0))
             return nil
-        case 124:      // → — move quad 5 cm right
-            renderer.adjustQuadPosition(by: SIMD3(0.05, 0, 0))
+        case 124:      // → — move selected monitor 5 cm right
+            renderer.nudgeSelected(by: SIMD3(0.05, 0, 0))
             return nil
-        case 125:      // ↓ — move quad 5 cm down
-            renderer.adjustQuadPosition(by: SIMD3(0, -0.05, 0))
+        case 125:      // ↓ — move selected monitor 5 cm down
+            renderer.nudgeSelected(by: SIMD3(0, -0.05, 0))
             return nil
-        case 126:      // ↑ — move quad 5 cm up
-            renderer.adjustQuadPosition(by: SIMD3(0, 0.05, 0))
+        case 126:      // ↑ — move selected monitor 5 cm up
+            renderer.nudgeSelected(by: SIMD3(0, 0.05, 0))
             return nil
-        case 43:       // , — move quad 10 cm farther
-            renderer.adjustQuadPosition(by: SIMD3(0, 0, -0.10))
+        case 43:       // , — move selected monitor 10 cm farther (debug depth)
+            renderer.nudgeSelected(by: SIMD3(0, 0, -0.10))
             return nil
-        case 47:       // . — move quad 10 cm closer
-            renderer.adjustQuadPosition(by: SIMD3(0, 0, 0.10))
+        case 47:       // . — move selected monitor 10 cm closer (debug depth)
+            renderer.nudgeSelected(by: SIMD3(0, 0, 0.10))
             return nil
-        case 24:       // = — scale quad up (1.1×, aspect-preserving)
-            renderer.adjustQuadScale(by: 1.1)
+        case 24:       // = — scale selected monitor up (1.1×)
+            renderer.adjustSelectedScale(by: 1.1)
             return nil
-        case 27:       // - — scale quad down (0.9×, aspect-preserving)
-            renderer.adjustQuadScale(by: 0.9)
+        case 27:       // - — scale selected monitor down (0.9×)
+            renderer.adjustSelectedScale(by: 0.9)
+            return nil
+        case 18:       // 1 — select monitor 1
+            renderer.selectMonitor(1)
+            return nil
+        case 19:       // 2 — select monitor 2
+            renderer.selectMonitor(2)
+            return nil
+        case 20:       // 3 — select monitor 3
+            renderer.selectMonitor(3)
             return nil
         case 11:       // B — toggle full vs yaw-only billboard
             renderer.toggleBillboardMode()

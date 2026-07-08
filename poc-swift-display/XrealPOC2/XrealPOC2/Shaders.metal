@@ -21,8 +21,12 @@ vertex VertexOut vertexShader(uint vid [[vertex_id]],
     return out;
 }
 
+// POC 4J-2 — `tint` multiplies the sampled color. (1,1,1,1) for normal
+// content; the selection-highlight border draws a 1×1 white texture tinted
+// with the highlight color, so the same pipeline paints both.
 fragment float4 fragmentShader(VertexOut in [[stage_in]],
                                texture2d<float> tex [[texture(0)]],
-                               sampler texSampler [[sampler(0)]]) {
-    return tex.sample(texSampler, in.uv);
+                               sampler texSampler [[sampler(0)]],
+                               constant float4 &tint [[buffer(0)]]) {
+    return tex.sample(texSampler, in.uv) * tint;
 }

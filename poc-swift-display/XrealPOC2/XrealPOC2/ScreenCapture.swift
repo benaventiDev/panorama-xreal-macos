@@ -77,11 +77,19 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         return _mtlTexture
     }
 
-    /// Begin capturing the content virtual display. Asynchronous: returns
+    // POC 4J-2 — a short label ("Monitor 1"…) so multi-stream logs are
+    // distinguishable, and the capture scale (1 = logical points, 2 = native
+    // HiDPI backing). 4I proved 2× native; 4J-2 keeps it the default but 3
+    // simultaneous streams cost more (see 4J2_NOTES) — drop to 1 if bandwidth
+    // forces it.
+    private var label = "?"
+
+    /// Begin capturing a content virtual display. Asynchronous: returns
     /// once the stream has started (or throws if it can't). First call on
     /// a fresh install triggers the macOS Screen Recording permission
-    /// prompt.
-    func start(contentDisplayID: CGDirectDisplayID) async throws {
+    /// prompt. `captureScale` multiplies the logical size (2 = native pixels).
+    func start(contentDisplayID: CGDirectDisplayID, captureScale: Int = 2, label: String = "?") async throws {
+        self.label = label
         let content = try await SCShareableContent.excludingDesktopWindows(
             false,
             onScreenWindowsOnly: false
@@ -92,7 +100,7 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         let inventory = content.displays
             .map { "\($0.displayID)(\($0.width)x\($0.height))" }
             .joined(separator: " ")
-        poc4iLog("capture", "SCK displays: [\(inventory)] — targeting id=\(contentDisplayID)")
+        poc4iLog("capture", "[\(label)] SCK displays: [\(inventory)] — targeting id=\(contentDisplayID)")
 
         guard let target = content.displays.first(where: {
             $0.displayID == contentDisplayID
@@ -124,8 +132,8 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         // (probe 3: cfg at logical size delivers logical pixels — the AV-4
         // Retina question, resolved here in favor of native).
         let config = SCStreamConfiguration()
-        config.width = target.width * 2
-        config.height = target.height * 2
+        config.width = target.width * captureScale
+        config.height = target.height * captureScale
         expectedWidth = config.width
         expectedHeight = config.height
         config.pixelFormat = kCVPixelFormatType_32BGRA
@@ -142,7 +150,7 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         )
         try await stream.startCapture()
         self.stream = stream
-        poc4iLog("capture", "SCStream started — display \(target.displayID) " +
+        poc4iLog("capture", "[\(label)] SCStream started — display \(target.displayID) " +
             "(\(target.width)x\(target.height) points) at \(config.width)x\(config.height) px")
     }
 
@@ -209,9 +217,9 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         // display's native size, not another display's.
         if count == 1 {
             if width == expectedWidth && height == expectedHeight {
-                poc4iLog("capture", "routing OK — first frame \(width)x\(height) matches content display")
+                poc4iLog("capture", "[\(label)] routing OK — first frame \(width)x\(height) matches content display")
             } else {
-                poc4iLog("capture", "routing MISMATCH (FB17797423?) — first frame " +
+                poc4iLog("capture", "[\(label)] routing MISMATCH (FB17797423?) — first frame " +
                     "\(width)x\(height), expected \(expectedWidth)x\(expectedHeight)")
             }
         }
@@ -219,7 +227,7 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         // Heartbeat at roughly 1 Hz so the console shows liveness without
         // spamming. Assumes ~60 fps capture; the print is cheap.
         if count % 60 == 1 {
-            pocPrint("[capture] frame=\(count) size=\(width)x\(height)")
+            pocPrint("[capture:\(label)] frame=\(count) size=\(width)x\(height)")
         }
     }
 

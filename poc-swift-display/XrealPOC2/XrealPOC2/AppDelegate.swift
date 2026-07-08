@@ -192,26 +192,53 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private let ffiThread = FFIWorkThread()
     private var pollTimer: Timer?
     private var startTime: CFAbsoluteTime = 0
-    private var screenCapture: ScreenCapture?
 
-    // POC 4I mirror architecture. Two virtual displays with fixed
-    // identities (probe 9: macOS keys arrangement memory to
-    // vendor/product/serial — non-zero, stable, distinct per display):
+    // POC 4I/4J-2 mirror architecture. One compositor + N content virtual
+    // displays, all with fixed identities (probe 9: macOS keys arrangement
+    // memory to vendor/product/serial — non-zero, stable, distinct per
+    // display):
     //
     //  - "Xreal Compositor": 3840×1080@60 LoDPI. The glasses hardware-
-    //    mirror it; our stereo render window lives on it.
-    //  - "Xreal Monitor 1": 5120×1440@60 HiDPI (10240×2880 backing). The
-    //    big content monitor the user drags real app windows onto; SCK
-    //    captures it into the AR quad.
+    //    mirror it; our stereo render window lives on it. (product 0x0001)
+    //  - "Xreal Monitor 1/2/3": 2560×1440@60 HiDPI (5120×2880 backing).
+    //    The content monitors the user drags real app windows onto; each has
+    //    its own SCK stream → its own AR quad. Distinct serial per monitor
+    //    (1/2/3) so macOS remembers each one's arrangement independently.
     //
     // Probe 10 sharp edge: these references ARE the displays' lifetimes.
     // Scope deliberately — teardown drops them inside an autoreleasepool.
     private let virtualVendorID: UInt32 = 0x5852 // "XR" — also the fingerprint for isOwnVirtualDisplay
     private let compositorProductID: UInt32 = 0x0001
     private let contentProductID: UInt32 = 0x0002
-    private let virtualSerialNum: UInt32 = 0x0001
+    private let compositorSerialNum: UInt32 = 0x0001
+    /// Distinct serial per content monitor → distinct vendor/product/serial
+    /// identity → macOS keeps each monitor's arrangement side separately.
+    private func contentSerial(forIndex index: Int) -> UInt32 { UInt32(index) }
     private var compositorDisplay: CGVirtualDisplay?
-    private var contentDisplay: CGVirtualDisplay?
+    private var contentDisplays: [CGVirtualDisplay] = []   // index-ordered: monitor 1 == [0]
+    private var screenCaptures: [ScreenCapture] = []
+
+    // POC 4J-2 arrangement memory (headline). The world-side layout persists
+    // to JSON; the macOS-side arrangement persists via the fixed identities +
+    // the FIX-1 guardian. `arrangement` is always kept current in memory so a
+    // teardown/quit flush can't lose the last change.
+    private let arrangementStore = ArrangementStore()
+    private var arrangement: Arrangement!
+    private let defaultMonitorCount = 3
+    private let maxMonitors = 3            // SCK-routing cap (verified in 4J2_NOTES)
+    private var targetMonitorCount = 3     // resolved from saved config at launch
+    private var rendererConfigured = false // one-shot: renderer monitors set up
+
+    // Default content-monitor resolution + world geometry. captureScale 2 =
+    // native HiDPI pixels (4I-proven for sharp text); drop to 1 if 3
+    // simultaneous streams overrun bandwidth (recorded in 4J2_NOTES). The
+    // metres constants must match Renderer.baseMonitorHeight / the wall depth
+    // so the DEFAULT layout the renderer draws matches what we persist.
+    private let defaultMonitorWidthPoints = 2560
+    private let defaultMonitorHeightPoints = 1440
+    private let contentCaptureScale = 2
+    private let wallDepth: Float = -2.0
+    private let monitorBaseHeightMeters: Float = 0.45
 
     // POC 4J-1: one CGEventTap for cursor confinement (keep the pointer out
     // of the invisible compositor rect) + global hotkeys (⌘⌥=/-/R/B). Owned
@@ -293,6 +320,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.handleGlobalHotkey(action)
         }
 
+        // POC 4J-2: load the saved arrangement (or fall back to a default
+        // side-by-side layout) BEFORE attach so the virtual-display count and
+        // per-monitor resolutions are known when creation begins. The count is
+        // capped at what SCK routing supports (maxMonitors).
+        let loaded = arrangementStore.load()
+        let count = min(maxMonitors, max(1, loaded?.monitorCount ?? defaultMonitorCount))
+        targetMonitorCount = count
+        arrangement = normalizedArrangement(loaded, count: count)
+        poc4jLog("config", "target monitor count = \(targetMonitorCount)")
+
         // FIX-1 Step 1 — baseline fingerprint of every display at launch,
         // before any guardian/attach activity touches the arrangement.
         logDisplayInventory(context: "launch")
@@ -354,33 +391,136 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Screen capture (POC 4B, retargeted at the content virtual in 4I)
 
-    /// Wire SCK capture of the content virtual display into the renderer.
+    /// Wire one SCK stream per content virtual display into the renderer.
     /// Called from the attach state machine once the whole topology chain
     /// (virtuals + parking + mirror + render window) is up — probe 4 rule:
     /// all topology work strictly before any capture.
-    private func startContentCapture(contentDisplayID: CGDirectDisplayID) {
+    private func startContentCaptures() {
         guard let renderer = currentGameViewController?.renderer else {
             poc4iLog("capture", "skipped — renderer not available")
             return
         }
-        do {
-            let capture = try ScreenCapture(device: renderer.device)
-            self.screenCapture = capture
-            renderer.screenCapture = capture
-            // start() is async (TCC checks, SCK enumeration). If it fails,
-            // the renderer keeps the POC 4A static test image as its
-            // texture source — the app stays functional.
-            Task {
-                do {
-                    try await capture.start(contentDisplayID: contentDisplayID)
-                } catch {
-                    poc4iLog("capture", "SCK start FAILED: \(error.localizedDescription)")
+        for (i, vd) in contentDisplays.enumerated() {
+            let index = i + 1
+            let label = "Monitor \(index)"
+            let displayID = vd.displayID
+            do {
+                let capture = try ScreenCapture(device: renderer.device)
+                screenCaptures.append(capture)
+                renderer.attachCapture(capture, toMonitorIndex: index)
+                // start() is async (TCC checks, SCK enumeration). On failure
+                // the renderer keeps the POC 4A test image for that monitor —
+                // the app stays functional.
+                Task {
+                    do {
+                        try await capture.start(contentDisplayID: displayID,
+                                                captureScale: contentCaptureScale, label: label)
+                    } catch {
+                        poc4iLog("capture", "[\(label)] SCK start FAILED: \(error.localizedDescription)")
+                    }
                 }
+                poc4iLog("capture", "[\(label)] SCK start dispatched — target content display id=\(displayID)")
+            } catch {
+                poc4iLog("capture", "[\(label)] SCK init FAILED: \(error.localizedDescription)")
             }
-            poc4iLog("capture", "SCK start dispatched — target content display id=\(contentDisplayID)")
-        } catch {
-            poc4iLog("capture", "SCK init FAILED: \(error.localizedDescription)")
         }
+    }
+
+    // MARK: - POC 4J-2 arrangement (world-side layout persistence)
+
+    /// Build a default side-by-side layout for `count` monitors: monitor 1
+    /// centered on the wall, the rest fanned right/left in index order, all at
+    /// the same fixed depth with a small gap (plan's design feedback).
+    private func defaultArrangement(count: Int) -> Arrangement {
+        let aspect = Float(defaultMonitorWidthPoints) / Float(defaultMonitorHeightPoints)
+        let widthM = monitorBaseHeightMeters * aspect     // at scale 1.0
+        let gap: Float = 0.12
+        let span = widthM + gap
+        var monitors: [MonitorConfig] = []
+        for i in 1...count {
+            // slot: 1→0 (center), 2→+1, 3→−1, 4→+2, 5→−2, …
+            let slot: Int
+            if i == 1 { slot = 0 }
+            else if i % 2 == 0 { slot = i / 2 } else { slot = -(i / 2) }
+            monitors.append(MonitorConfig(
+                index: i, serial: contentSerial(forIndex: i),
+                widthPoints: defaultMonitorWidthPoints, heightPoints: defaultMonitorHeightPoints,
+                x: Float(slot) * span, y: 0, z: wallDepth, scale: 1.0))
+        }
+        return Arrangement(version: Arrangement.currentVersion, monitorCount: count,
+                           billboardYawOnly: true, monitors: monitors)
+    }
+
+    /// Reconcile a loaded arrangement (possibly nil, or with a different count)
+    /// down to exactly `count` monitors, filling any gaps from the default
+    /// layout. Guarantees `arrangement.monitors` covers indices 1…count.
+    private func normalizedArrangement(_ base: Arrangement?, count: Int) -> Arrangement {
+        let def = defaultArrangement(count: count)
+        guard let base else { return def }
+        var monitors: [MonitorConfig] = []
+        for i in 1...count {
+            monitors.append(base.monitors.first { $0.index == i } ?? def.monitors[i - 1])
+        }
+        return Arrangement(version: Arrangement.currentVersion, monitorCount: count,
+                           billboardYawOnly: base.billboardYawOnly, monitors: monitors)
+    }
+
+    /// Apply the arrangement to the renderer's monitor quads. Aspect comes
+    /// from each monitor's resolution; position/scale from the saved layout;
+    /// billboard mode is global. Wires the change callback so subsequent
+    /// nudges/resizes/toggles persist (debounced).
+    private func configureRendererMonitors() {
+        guard let renderer = currentGameViewController?.renderer else { return }
+        let specs: [(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float)] =
+            (0..<contentDisplays.count).map { i in
+                let index = i + 1
+                let cfg = arrangement.monitors.first { $0.index == index }
+                let wPts = cfg?.widthPoints ?? defaultMonitorWidthPoints
+                let hPts = cfg?.heightPoints ?? defaultMonitorHeightPoints
+                return (index: index,
+                        aspect: Float(wPts) / Float(hPts),
+                        position: SIMD3<Float>(cfg?.x ?? 0, cfg?.y ?? 0, cfg?.z ?? wallDepth),
+                        scale: cfg?.scale ?? 1.0)
+            }
+        renderer.setMonitors(specs)
+        renderer.billboardMode = arrangement.billboardYawOnly ? .yawOnly : .full
+        renderer.selectMonitor(1)
+        renderer.onArrangementChanged = { [weak self] in self?.scheduleArrangementSave() }
+        rendererConfigured = true
+        poc4jLog("config", "renderer configured with \(specs.count) monitor(s), " +
+            "billboard=\(arrangement.billboardYawOnly ? "yawOnly" : "full")")
+    }
+
+    /// Rebuild `arrangement` from the renderer's live state + the displays'
+    /// identities and save it (debounced). Invoked on every persistable change.
+    private func scheduleArrangementSave() {
+        guard let renderer = currentGameViewController?.renderer else { return }
+        let snapshot = renderer.arrangementSnapshot()
+        var monitors: [MonitorConfig] = []
+        for (i, _) in contentDisplays.enumerated() {
+            let index = i + 1
+            let snap = snapshot.first { $0.index == index }
+            let base = arrangement.monitors.first { $0.index == index }
+            let pos = snap?.position
+            monitors.append(MonitorConfig(
+                index: index, serial: contentSerial(forIndex: index),
+                widthPoints: base?.widthPoints ?? defaultMonitorWidthPoints,
+                heightPoints: base?.heightPoints ?? defaultMonitorHeightPoints,
+                x: pos?.x ?? base?.x ?? 0,
+                y: pos?.y ?? base?.y ?? 0,
+                z: pos?.z ?? base?.z ?? wallDepth,
+                scale: snap?.scale ?? base?.scale ?? 1.0))
+        }
+        arrangement = Arrangement(version: Arrangement.currentVersion,
+            monitorCount: monitors.count, billboardYawOnly: renderer.isBillboardYawOnly,
+            monitors: monitors)
+        arrangementStore.save(arrangement)
+    }
+
+    /// Force an immediate write of the current arrangement (teardown/quit) so
+    /// a pending debounce timer can't drop the user's last change.
+    private func flushArrangement() {
+        if let arrangement { arrangementStore.flush(arrangement) }
     }
 
     // POC 4H — must be false. The storyboard window is orderOut'd in
@@ -737,15 +877,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let mirrorSlaves = displays.filter { d in
             let master = CGDisplayMirrorsDisplay(d.id)
             guard master != kCGNullDirectDisplay else { return false }
-            // POC 4I: the ONE intentional mirror — the glasses hardware-
-            // mirroring an Xreal compositor virtual. Matched by FINGERPRINT
-            // (glasses ← vendor-0x5852 display), not by our live ref: a
+            // The glasses hardware-mirroring one of OUR virtuals is never a
+            // scramble to dissolve: during creation 26.5 transiently hijacks
+            // the glasses onto whatever virtual was just made (compositor or a
+            // content display), and step 6 authoritatively (re)points them at
+            // the compositor at the end of attach — with the self-heal block
+            // re-asserting it if anything scrambles it later. Matched by
+            // FINGERPRINT (glasses ← vendor-0x5852), not by our live ref: a
             // second app instance has compositorDisplay == nil and would
             // otherwise dissolve the running instance's mirror (observed
-            // 2026-07-07 — a snippet-spawned instance did exactly that).
-            // Everything else (incl. a real monitor hijacked into mirroring
-            // our virtuals — the Samsung does this systematically on 26.5)
-            // gets dissolved.
+            // 2026-07-07). Everything else (incl. a real monitor hijacked into
+            // mirroring our virtuals — the Samsung, systematically) is dissolved.
             if isGlassesDisplay(d.id), isOwnVirtualDisplay(master) {
                 return false
             }
@@ -880,9 +1022,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         pocLog("attach: glasses CG id=\(glasses.id) \(glasses.width)x\(glasses.height) active=\(glasses.isActive)")
 
         // Step 2: not yet SBS → engage; the EDID-change reconfig event
-        // re-enters this function. Skipped once the mirror is up — a
-        // mirror-slave's width reads as the mirror set's, not its own.
-        if !mirrorConfigured && CGDisplayPixelsWide(glasses.id) != 3840 {
+        // re-enters this function. Gated on compositorDisplay == nil: the
+        // width check is ONLY meaningful before we start creating virtuals.
+        // Once creation begins, 26.5 can transiently mirror-slave the glasses
+        // onto a 2560px content display, making them read 2560 — which used to
+        // wedge attach here forever (POC 4J-2). By that point SBS is already
+        // engaged, so the gate is no longer needed.
+        if compositorDisplay == nil && CGDisplayPixelsWide(glasses.id) != 3840 {
             pocLog("attach: glasses at \(CGDisplayPixelsWide(glasses.id))px — requesting SBS engage")
             engageSBSIfReady()
             return
@@ -902,6 +1048,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if compositorDisplay == nil {
             guard let vd = makeVirtualDisplay(
                 name: "Xreal Compositor", productID: compositorProductID,
+                serialNum: compositorSerialNum,
                 widthPoints: 3840, heightPoints: 1080, hiDPI: false,
                 sizeInMillimeters: CGSize(width: 895, height: 252)
             ) else {
@@ -913,17 +1060,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             advanceTopologyGate(by: 0.6)
             return
         }
-        if contentDisplay == nil {
+        // Content monitors, created one per pass with a settle delay (each
+        // creation fires reconfig events, and on 26.5 can hijack a real
+        // monitor into mirroring the new virtual — step 5 + the guardian cure
+        // that). One display per monitor 1…targetMonitorCount.
+        if contentDisplays.count < targetMonitorCount {
+            let index = contentDisplays.count + 1
+            let cfg = arrangement.monitors.first { $0.index == index }
+            let wPts = cfg?.widthPoints ?? defaultMonitorWidthPoints
+            let hPts = cfg?.heightPoints ?? defaultMonitorHeightPoints
+            // Physical size ~ a 27" panel scaled to the monitor's aspect, so
+            // the reported DPI lands in the HiDPI band (2× backing).
+            let mmH = 335.0
+            let mmW = mmH * Double(wPts) / Double(hPts)
             guard let vd = makeVirtualDisplay(
-                name: "Xreal Monitor 1", productID: contentProductID,
-                widthPoints: 5120, heightPoints: 1440, hiDPI: true,
-                sizeInMillimeters: CGSize(width: 1190, height: 335)
+                name: "Xreal Monitor \(index)", productID: contentProductID,
+                serialNum: contentSerial(forIndex: index),
+                widthPoints: UInt32(wPts), heightPoints: UInt32(hPts), hiDPI: true,
+                sizeInMillimeters: CGSize(width: mmW, height: mmH)
             ) else {
-                poc4iLog("topology", "content virtual creation FAILED — stopping attach")
+                // Cap at what we have so the flow proceeds to park/mirror with
+                // the monitors that DID come up (SCK-routing / creation limit).
+                poc4iLog("topology", "content virtual #\(index) creation FAILED — capping at \(contentDisplays.count) monitor(s)")
+                if contentDisplays.isEmpty { return }
+                targetMonitorCount = contentDisplays.count
+                advanceTopologyGate(by: 0.6)
                 return
             }
-            contentDisplay = vd
-            poc4iLog("topology", "content virtual created id=\(vd.displayID) (5120x1440@60 HiDPI, 10240x2880 backing)")
+            contentDisplays.append(vd)
+            poc4iLog("topology", "content virtual #\(index) created id=\(vd.displayID) " +
+                "(\(wPts)x\(hPts)@60 HiDPI, \(wPts * 2)x\(hPts * 2) backing)")
             advanceTopologyGate(by: 0.6)
             return
         }
@@ -975,10 +1141,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             repositionRenderWindowIfNeeded()
         }
 
-        // Step 8: SCK capture of the content virtual — only now, with the
-        // full topology settled (probe 4 rule).
-        if screenCapture == nil, let content = contentDisplay {
-            startContentCapture(contentDisplayID: content.displayID)
+        // Configure the renderer's monitor quads from the arrangement once the
+        // displays exist (before capture, so the fallback test images show in
+        // the right layout while streams warm up).
+        if !rendererConfigured {
+            configureRendererMonitors()
+        }
+
+        // Step 8: SCK capture of every content virtual — only now, with the
+        // full topology settled (probe 4 rule). One stream per monitor.
+        if screenCaptures.isEmpty, !contentDisplays.isEmpty {
+            startContentCaptures()
         }
     }
 
@@ -1009,6 +1182,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func makeVirtualDisplay(
         name: String,
         productID: UInt32,
+        serialNum: UInt32,
         widthPoints: UInt32,
         heightPoints: UInt32,
         hiDPI: Bool,
@@ -1019,7 +1193,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         desc.name = name
         desc.vendorID = virtualVendorID
         desc.productID = productID
-        desc.serialNum = virtualSerialNum
+        desc.serialNum = serialNum
         let scale: UInt32 = hiDPI ? 2 : 1
         desc.maxPixelsWide = widthPoints * scale
         desc.maxPixelsHigh = heightPoints * scale
@@ -1055,14 +1229,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     ///  - Park the compositor in the far corner beyond the content display;
     ///    it only hosts our render window.
     private func parkVirtualDisplays(glassesID: CGDirectDisplayID) -> Bool {
-        guard let comp = compositorDisplay, let content = contentDisplay else { return false }
-        let ownIDs: Set<CGDirectDisplayID> = [comp.displayID, content.displayID]
+        guard let comp = compositorDisplay, !contentDisplays.isEmpty else { return false }
+        var ownIDs: Set<CGDirectDisplayID> = [comp.displayID]
+        contentDisplays.forEach { ownIDs.insert($0.displayID) }
         let displays = enumerateCGDisplays()
         var configRef: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
             poc4iLog("topology", "park: CGBeginDisplayConfiguration FAILED")
             return false
         }
+        // Un-hijack any real monitor 26.5 pulled into mirroring one of our
+        // virtuals (the Samsung does this systematically), restoring its mode.
         for d in displays where !ownIDs.contains(d.id) && d.id != glassesID
             && ownIDs.contains(CGDisplayMirrorsDisplay(d.id)) {
             let rc = CGConfigureDisplayMirrorOfDisplay(config, d.id, kCGNullDirectDisplay)
@@ -1078,19 +1255,40 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .filter { !ownIDs.contains($0.id) && !isGlassesDisplay($0.id) }
             .map { CGDisplayBounds($0.id).maxX }
             .max() ?? 0
-        let contentX = Int32(realRight)
-        let compositorX = contentX + 5120
-        let rcContent = CGConfigureDisplayOrigin(config, content.displayID, contentX, 0)
-        poc4iLog("topology", "park: content origin -> (\(contentX),0) rc=\(rcContent.rawValue)")
-        let rcComp = CGConfigureDisplayOrigin(config, comp.displayID, compositorX, 1440)
-        poc4iLog("topology", "park: compositor origin -> (\(compositorX),1440) rc=\(rcComp.rawValue)")
+
+        // Park the content monitors side by side, immediately right of the
+        // real displays — the user drags app windows onto them, so each must
+        // be cursor-reachable. Order them left→right by their AR world x so
+        // the macOS desktop layout MIRRORS what the user sees in the glasses
+        // (drag a window right → it lands on the monitor that's on the right in
+        // AR). The AR x comes from the loaded/last-saved arrangement, so the
+        // desktop order tracks how the user arranged the monitors last session.
+        let orderedForDesktop = contentDisplays.enumerated().sorted { lhs, rhs in
+            let lx = arrangement.monitors.first { $0.index == lhs.offset + 1 }?.x ?? 0
+            let rx = arrangement.monitors.first { $0.index == rhs.offset + 1 }?.x ?? 0
+            return lx < rx
+        }
+        var allOK = true
+        var x = Int32(realRight)
+        for (offset, vd) in orderedForDesktop {
+            let rc = CGConfigureDisplayOrigin(config, vd.displayID, x, 0)
+            poc4iLog("topology", "park: content #\(offset + 1) id=\(vd.displayID) origin -> (\(x),0) rc=\(rc.rawValue)")
+            if rc != .success { allOK = false }
+            x += Int32(CGDisplayPixelsWide(vd.displayID))
+        }
+        // Park the compositor in the far corner beyond all content monitors,
+        // offset in Y so it shares no edge with any display (corner-diagonal
+        // adjacency — the 4J-1 structural mitigation on top of the event-tap
+        // cursor confinement). It only hosts our render window.
+        let rcComp = CGConfigureDisplayOrigin(config, comp.displayID, x, 1440)
+        poc4iLog("topology", "park: compositor origin -> (\(x),1440) rc=\(rcComp.rawValue)")
+        if rcComp != .success { allOK = false }
         let done = CGCompleteDisplayConfiguration(config, .permanently)
-        poc4iLog("topology", "park: complete(.permanently) rc=\(done.rawValue)")
+        poc4iLog("topology", "park: complete(.permanently) rc=\(done.rawValue) allPerDisplayOK=\(allOK)")
         // Success requires the per-display rcs too: the transaction can
-        // complete rc=0 while an origin configure inside it failed
-        // (rc=1001 when the display hadn't finished registering — wear
-        // test 2026-07-07). The caller retries on partial failure.
-        return done == .success && rcContent == .success && rcComp == .success
+        // complete rc=0 while an origin configure inside it failed (rc=1001
+        // when a display hadn't finished registering). Caller retries.
+        return done == .success && allOK
     }
 
     /// Glasses hardware-mirror the compositor virtual (probe 5: DCP-level
@@ -1202,10 +1400,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         switch action {
-        case .scaleUp:         renderer.adjustQuadScale(by: 1.1)
-        case .scaleDown:       renderer.adjustQuadScale(by: 0.9)
+        case .scaleUp:         renderer.adjustSelectedScale(by: 1.1)
+        case .scaleDown:       renderer.adjustSelectedScale(by: 0.9)
         case .recenter:        renderer.recenter()
         case .toggleBillboard: renderer.toggleBillboardMode()
+        case .selectMonitor(let n): renderer.selectMonitor(n)
+        case .nudge(let dx, let dy, let coarse):
+            let step: Float = coarse ? 0.25 : 0.05
+            renderer.nudgeSelected(by: SIMD3(Float(dx) * step, Float(dy) * step, 0))
         }
     }
 
@@ -1235,21 +1437,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// probe trap 2: un-mirroring alone wedges the slave's mode and
     /// subsequent mode-sets return CGError(0) as silent no-ops).
     private func teardownMirrorArchitecture(reason: String) {
-        guard compositorDisplay != nil || contentDisplay != nil || renderWindow != nil else {
+        guard compositorDisplay != nil || !contentDisplays.isEmpty || renderWindow != nil else {
             poc4iLog("teardown", "nothing to tear down reason=\(reason)")
             return
         }
         poc4iLog("teardown", "begin reason=\(reason)")
+
+        // POC 4J-2: flush the arrangement synchronously before anything is
+        // released, so the user's last nudge/resize survives quit/unplug even
+        // if the debounce timer hadn't fired.
+        flushArrangement()
 
         // POC 4J-1: drop cursor confinement + global hotkeys first — the
         // compositor rect they guard is about to disappear, and no event tap
         // must survive the session.
         eventTap.stop()
 
-        // Capture first — its source display is about to disappear.
-        screenCapture?.stop()
-        screenCapture = nil
-        currentGameViewController?.renderer?.screenCapture = nil
+        // Capture first — the source displays are about to disappear. Stop
+        // every stream and drop the renderer's texture refs.
+        for capture in screenCaptures { capture.stop() }
+        screenCaptures.removeAll()
+        currentGameViewController?.renderer?.detachAllCaptures()
 
         // Render window down; hand the GameViewController back to the
         // storyboard window so a reconnect can re-host it.
@@ -1282,16 +1490,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         mirrorConfigured = false
         virtualsParked = false
+        rendererConfigured = false
 
-        // Probe 10 sharp edge: these references ARE the displays'
-        // lifetimes, and a lingering autoreleased strong ref kept a probe
-        // display alive for the whole process life. Drop both inside an
-        // explicit autoreleasepool so they're gone (≤1 s) deterministically.
+        // Probe 10 sharp edge: these references ARE the displays' lifetimes,
+        // and a lingering autoreleased strong ref kept a probe display alive
+        // for the whole process life. Drop ALL of them inside an explicit
+        // autoreleasepool so they're gone (≤1 s) deterministically.
         autoreleasepool {
-            contentDisplay = nil
+            contentDisplays.removeAll()
             compositorDisplay = nil
         }
-        poc4iLog("teardown", "virtual displays released")
+        poc4iLog("teardown", "\(targetMonitorCount) content + compositor virtual displays released")
     }
 
     // MARK: - PACE-1 companion
@@ -1337,7 +1546,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         flags: CGDisplayChangeSummaryFlags
     ) {
         let glassesPresent = findGlassesCGDisplay() != nil
-        let architectureUp = compositorDisplay != nil || contentDisplay != nil || renderWindow != nil
+        let architectureUp = compositorDisplay != nil || !contentDisplays.isEmpty || renderWindow != nil
         poc4hLog("reconfig",
             "handle display=\(display) flags=[\(describeFlags(flags))] " +
             "glassesPresent=\(glassesPresent) architectureUp=\(architectureUp) " +
