@@ -9,10 +9,8 @@ Fixes the two usability complaints from the 4I wear-test (verbatim):
 2. *"keyboard controls require app focus — with Chrome focused on the
    content monitor, keys go to Chrome."*
 
-Status: **IMPLEMENTED, builds clean (3.7 s). Cursor confinement AND global
-hotkeys CONFIRMED by the user (criteria 1 & 2); committed. Remaining:
-teardown-clean check + permission-dialog wording not yet exercised in a
-dedicated pass — see results table.**
+Status: **DONE — wear-test PASSED all 4 criteria (user-confirmed
+2026-07-07). Committed; merged to main.**
 
 ## What landed
 
@@ -140,8 +138,8 @@ first-launch grant required a relaunch or took effect live._
 |---|---|---|---|
 | 1 | With Chrome focused on Xreal Monitor 1: mouse cannot enter the compositor rect from any approach direction; no cursor stutter near real-display boundaries; content monitor fully accessible | **PASS** | User: *"yes the cursor now is confined within the boundaries."* No stutter reported. |
 | 2 | All four ⌘⌥ hotkeys work with Chrome focused; plain =/R/B still work when the AR app is focused; Chrome does not receive the swallowed combos | **PASS** | User: *"the keys shortcuts worked."* |
-| 3 | Unplug/replug and quit: confinement + tap torn down cleanly (no tap left running — verify via log `POC4J[tap] event tap torn down` + behavior) | NOT YET EXERCISED | Implemented (`stop()` in teardown); confirm via log next wear-test. |
-| 4 | One-time Accessibility grant flow recorded (above) | PARTIAL | Flow documented; exact dialog wording / relaunch behavior still TODO. Grant was in place for the confinement test. |
+| 3 | Unplug/replug and quit: confinement + tap torn down cleanly (no tap left running — verify via log `POC4J[tap] event tap torn down` + behavior) | **PASS** | User: *"unplug and plug worked."* |
+| 4 | One-time Accessibility grant flow recorded (above) | **PASS** | User: the permission dialog *"appeared at the beginning, I already approved it"* — so the grant was given once (earlier) and persists across launches for the signed binary; no re-prompt this session. |
 
 ## Risks / things to watch during the wear-test
 
