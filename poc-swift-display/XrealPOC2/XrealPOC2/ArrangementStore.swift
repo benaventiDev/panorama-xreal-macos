@@ -36,6 +36,13 @@ struct MonitorConfig: Codable {
     var y: Float
     var z: Float
     var scale: Float
+    // POC 4J-2b: the macOS DESKTOP origin (CG global points, top-left space)
+    // this monitor was last placed at in System Settings → Displays. nil (an
+    // older v1 file, or a monitor never seen before) → park it side-by-side on
+    // attach, then save where it landed. Present → restore that origin instead
+    // of parking, so the user's desktop layout survives quit/relaunch.
+    var macOSOriginX: Int? = nil
+    var macOSOriginY: Int? = nil
 }
 
 /// The whole saved layout. `version` guards future format changes;
@@ -46,8 +53,16 @@ struct Arrangement: Codable {
     var monitorCount: Int
     var billboardYawOnly: Bool
     var monitors: [MonitorConfig]
+    // POC 4J-2b: the compositor's parked DESKTOP origin (CG global points).
+    // nil (older v1 file / first run) → park in the far corner on attach, then
+    // save where it landed.
+    var compositorOriginX: Int? = nil
+    var compositorOriginY: Int? = nil
 
-    static let currentVersion = 1
+    // v1: world-side layout only. v2 (4J-2b): adds the macOS desktop origins so
+    // the System Settings → Displays arrangement is remembered too. Decoding is
+    // tolerant — a v1 file simply has the origin fields absent (→ nil → park).
+    static let currentVersion = 2
 }
 
 final class ArrangementStore {
@@ -83,9 +98,17 @@ final class ArrangementStore {
         }
         do {
             let arrangement = try JSONDecoder().decode(Arrangement.self, from: data)
-            poc4jLog("config", "loaded arrangement: count=\(arrangement.monitorCount) " +
-                "billboardYawOnly=\(arrangement.billboardYawOnly) " +
-                "monitors=\(arrangement.monitors.map { "#\($0.index)@(\($0.x),\($0.y),\($0.z))×\($0.scale)" })")
+            let mons = arrangement.monitors.map { m -> String in
+                let desktop: String
+                if let ox = m.macOSOriginX { desktop = "(\(ox),\(m.macOSOriginY ?? 0))" }
+                else { desktop = "unparked" }
+                return "#\(m.index)@(\(m.x),\(m.y),\(m.z))×\(m.scale) desktop=\(desktop)"
+            }
+            let compDesktop: String
+            if let cx = arrangement.compositorOriginX { compDesktop = "(\(cx),\(arrangement.compositorOriginY ?? 0))" }
+            else { compDesktop = "unparked" }
+            poc4jLog("config", "loaded arrangement (v\(arrangement.version)): count=\(arrangement.monitorCount) " +
+                "billboardYawOnly=\(arrangement.billboardYawOnly) monitors=\(mons) compositorDesktop=\(compDesktop)")
             return arrangement
         } catch {
             poc4jLog("config", "*** arrangement file CORRUPT (\(error)) — ignoring, using defaults ***")

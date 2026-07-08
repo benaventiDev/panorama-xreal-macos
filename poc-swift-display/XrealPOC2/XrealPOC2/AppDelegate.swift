@@ -255,6 +255,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var virtualsParked = false
     private var mirrorConfigured = false
 
+    // POC 4J-2b: true while OUR own display-origin transaction (park / restore)
+    // is settling. CGCompleteDisplayConfiguration emits .moved events for the
+    // displays we just placed; without this latch the reconfig callback would
+    // misread them as the user rearranging monitors in System Settings and
+    // re-save. Cleared on a settle timer, mirroring guardianInFlight.
+    private var originWriteInFlight = false
+    // Convergence backstop: if the park transaction keeps failing WITH saved
+    // desktop origins applied (a stale origin macOS won't accept), drop the
+    // saved origins after this many attempts and park fresh so attach can't
+    // loop forever over a bad restore.
+    private var parkAttempts = 0
+    private let parkAttemptsMax = 3
+
     // Not-before gate for topology steps past creation. Creating a virtual
     // display fires reconfig events that re-enter attach within
     // milliseconds — before WindowServer has fully registered the display.
@@ -459,10 +472,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard let base else { return def }
         var monitors: [MonitorConfig] = []
         for i in 1...count {
+            // Preserve the whole MonitorConfig (incl. the 4J-2b macOS desktop
+            // origin) when the identity is known; fall back to the default
+            // (unparked → nil origin) for a monitor that's new this launch.
             monitors.append(base.monitors.first { $0.index == i } ?? def.monitors[i - 1])
         }
         return Arrangement(version: Arrangement.currentVersion, monitorCount: count,
-                           billboardYawOnly: base.billboardYawOnly, monitors: monitors)
+                           billboardYawOnly: base.billboardYawOnly, monitors: monitors,
+                           compositorOriginX: base.compositorOriginX,
+                           compositorOriginY: base.compositorOriginY)
     }
 
     /// Apply the arrangement to the renderer's monitor quads. Aspect comes
@@ -509,11 +527,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 x: pos?.x ?? base?.x ?? 0,
                 y: pos?.y ?? base?.y ?? 0,
                 z: pos?.z ?? base?.z ?? wallDepth,
-                scale: snap?.scale ?? base?.scale ?? 1.0))
+                scale: snap?.scale ?? base?.scale ?? 1.0,
+                // 4J-2b: this is a WORLD-side save (nudge/resize); carry the
+                // macOS desktop origin through untouched so it isn't wiped.
+                macOSOriginX: base?.macOSOriginX,
+                macOSOriginY: base?.macOSOriginY))
         }
         arrangement = Arrangement(version: Arrangement.currentVersion,
             monitorCount: monitors.count, billboardYawOnly: renderer.isBillboardYawOnly,
-            monitors: monitors)
+            monitors: monitors,
+            compositorOriginX: arrangement.compositorOriginX,
+            compositorOriginY: arrangement.compositorOriginY)
         arrangementStore.save(arrangement)
     }
 
@@ -1102,6 +1126,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if !virtualsParked {
             if parkVirtualDisplays(glassesID: glasses.id) {
                 virtualsParked = true
+                parkAttempts = 0
                 advanceTopologyGate(by: 1.0)
             } else {
                 // Retry after the gate reopens (rc=1001 is transient —
@@ -1214,7 +1239,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return vd
     }
 
-    /// Post-creation normalization + parking in one `.permanently`
+    /// Post-creation normalization + parking/restore in one `.permanently`
     /// transaction. The permanence matters twice over: probe 9 says
     /// arrangement memory is keyed to our fixed identities (parking sticks
     /// across launches), and the probes' unplanned finding says one
@@ -1224,15 +1249,37 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     ///  - Dissolve any mirror a real monitor got hijacked into onto our
     ///    virtuals, restoring the monitor's default mode (FIX-1 lesson:
     ///    breaking a mirror does not restore the slave's own mode).
-    ///  - Park the content display immediately right of the real displays —
-    ///    the user drags app windows onto it, so it must be cursor-reachable.
-    ///  - Park the compositor in the far corner beyond the content display;
-    ///    it only hosts our render window.
+    ///  - POC 4J-2b: each content monitor WITH a saved macOS desktop origin
+    ///    (`macOSOriginX/Y`) is placed back AT that origin — so the System
+    ///    Settings → Displays layout the user dragged together last session is
+    ///    restored, not clobbered. A monitor with NO saved origin (first ever
+    ///    appearance) is parked side-by-side right of the real displays as
+    ///    before; its landing origin is saved by the post-settle capture.
+    ///  - Sanity clamp: a saved origin that would overlap a real display's rect
+    ///    (a stale layout after the desk changed) falls back to parking that
+    ///    one monitor — never fail attach over a bad restore.
+    ///  - The compositor is restored to its saved parked origin, else parked in
+    ///    the far corner beyond the content monitors; it only hosts our window.
     private func parkVirtualDisplays(glassesID: CGDirectDisplayID) -> Bool {
         guard let comp = compositorDisplay, !contentDisplays.isEmpty else { return false }
+
+        // Convergence backstop: if a saved origin is stale enough that the park
+        // transaction keeps failing, drop the saved origins and park fresh so
+        // attach can't loop forever over a bad restore.
+        parkAttempts += 1
+        if parkAttempts > parkAttemptsMax && hasSavedMacOSOrigins {
+            poc4jLog("config", "*** park failed \(parkAttempts - 1)× with saved desktop " +
+                "origins — dropping them and parking fresh ***")
+            clearSavedMacOSOrigins()
+        }
+
         var ownIDs: Set<CGDirectDisplayID> = [comp.displayID]
         contentDisplays.forEach { ownIDs.insert($0.displayID) }
         let displays = enumerateCGDisplays()
+        // Real-display rects, for the overlap sanity clamp on a saved origin.
+        let realRects = displays
+            .filter { !ownIDs.contains($0.id) && !isGlassesDisplay($0.id) }
+            .map { CGDisplayBounds($0.id) }
         var configRef: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
             poc4iLog("topology", "park: CGBeginDisplayConfiguration FAILED")
@@ -1256,39 +1303,159 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .map { CGDisplayBounds($0.id).maxX }
             .max() ?? 0
 
-        // Park the content monitors side by side, immediately right of the
-        // real displays — the user drags app windows onto them, so each must
-        // be cursor-reachable. Order them left→right by their AR world x so
-        // the macOS desktop layout MIRRORS what the user sees in the glasses
-        // (drag a window right → it lands on the monitor that's on the right in
-        // AR). The AR x comes from the loaded/last-saved arrangement, so the
-        // desktop order tracks how the user arranged the monitors last session.
+        // Order the monitors that still need PARKING left→right by their AR
+        // world x so the first-run desktop layout MIRRORS what the user sees in
+        // the glasses (drag right → lands on the monitor that's on the right in
+        // AR). Monitors WITH a saved desktop origin ignore this — they go back
+        // exactly where the user left them.
         let orderedForDesktop = contentDisplays.enumerated().sorted { lhs, rhs in
             let lx = arrangement.monitors.first { $0.index == lhs.offset + 1 }?.x ?? 0
             let rx = arrangement.monitors.first { $0.index == rhs.offset + 1 }?.x ?? 0
             return lx < rx
         }
         var allOK = true
-        var x = Int32(realRight)
+        var parkX = Int32(realRight)   // running x for the side-by-side parking
         for (offset, vd) in orderedForDesktop {
-            let rc = CGConfigureDisplayOrigin(config, vd.displayID, x, 0)
-            poc4iLog("topology", "park: content #\(offset + 1) id=\(vd.displayID) origin -> (\(x),0) rc=\(rc.rawValue)")
-            if rc != .success { allOK = false }
-            x += Int32(CGDisplayPixelsWide(vd.displayID))
+            let index = offset + 1
+            let cfg = arrangement.monitors.first { $0.index == index }
+            let w = Int32(CGDisplayPixelsWide(vd.displayID))
+            let h = Int32(CGDisplayPixelsHigh(vd.displayID))
+            if let sx = cfg?.macOSOriginX, let sy = cfg?.macOSOriginY {
+                if originOverlapsReal(x: sx, y: sy, w: Int(w), h: Int(h), realRects: realRects) {
+                    // Stale saved origin overlaps a real display — park instead.
+                    poc4iLog("topology", "park: content #\(index) saved desktop origin " +
+                        "(\(sx),\(sy)) overlaps a real display — parking at (\(parkX),0) instead")
+                    let rc = CGConfigureDisplayOrigin(config, vd.displayID, parkX, 0)
+                    if rc != .success { allOK = false }
+                    parkX += w
+                } else {
+                    let rc = CGConfigureDisplayOrigin(config, vd.displayID, Int32(sx), Int32(sy))
+                    poc4iLog("topology", "park: content #\(index) id=\(vd.displayID) RESTORE " +
+                        "desktop origin -> (\(sx),\(sy)) rc=\(rc.rawValue)")
+                    if rc != .success { allOK = false }
+                }
+            } else {
+                // First appearance — park side-by-side; the post-settle capture
+                // saves where it landed so next launch restores it.
+                let rc = CGConfigureDisplayOrigin(config, vd.displayID, parkX, 0)
+                poc4iLog("topology", "park: content #\(index) id=\(vd.displayID) origin -> (\(parkX),0) rc=\(rc.rawValue)")
+                if rc != .success { allOK = false }
+                parkX += w
+            }
         }
-        // Park the compositor in the far corner beyond all content monitors,
-        // offset in Y so it shares no edge with any display (corner-diagonal
-        // adjacency — the 4J-1 structural mitigation on top of the event-tap
-        // cursor confinement). It only hosts our render window.
-        let rcComp = CGConfigureDisplayOrigin(config, comp.displayID, x, 1440)
-        poc4iLog("topology", "park: compositor origin -> (\(x),1440) rc=\(rcComp.rawValue)")
+        // Compositor: restore its saved parked origin if we have one, else park
+        // in the far corner beyond all content monitors, offset in Y so it
+        // shares no edge with any display (corner-diagonal adjacency — the 4J-1
+        // structural mitigation on top of the event-tap cursor confinement).
+        let compX = arrangement.compositorOriginX.map { Int32($0) } ?? parkX
+        let compY = arrangement.compositorOriginY.map { Int32($0) } ?? 1440
+        let rcComp = CGConfigureDisplayOrigin(config, comp.displayID, compX, compY)
+        poc4iLog("topology", "park: compositor origin -> (\(compX),\(compY)) rc=\(rcComp.rawValue)")
         if rcComp != .success { allOK = false }
+
+        // Suppress the reconfig callback's user-rearrange capture for the
+        // .moved events THIS transaction is about to emit.
+        originWriteInFlight = true
         let done = CGCompleteDisplayConfiguration(config, .permanently)
         poc4iLog("topology", "park: complete(.permanently) rc=\(done.rawValue) allPerDisplayOK=\(allOK)")
+        let ok = done == .success && allOK
+        // Clear the latch after the transaction settles; on success also
+        // capture where every display ACTUALLY landed (CG may nudge origins to
+        // avoid overlap) so freshly-parked monitors get a saved origin.
+        DispatchQueue.main.asyncAfter(deadline: .now() + guardianSettleDelay + 0.2) { [weak self] in
+            guard let self else { return }
+            self.originWriteInFlight = false
+            if ok { self.captureAndSaveMacOSOrigins(reason: "post-park settle") }
+        }
         // Success requires the per-display rcs too: the transaction can
         // complete rc=0 while an origin configure inside it failed (rc=1001
         // when a display hadn't finished registering). Caller retries.
-        return done == .success && allOK
+        return ok
+    }
+
+    /// True if any content monitor or the compositor has a saved macOS desktop
+    /// origin (i.e. this isn't a pure first-run park).
+    private var hasSavedMacOSOrigins: Bool {
+        arrangement.compositorOriginX != nil
+            || arrangement.monitors.contains { $0.macOSOriginX != nil }
+    }
+
+    /// Drop every saved macOS desktop origin (the convergence backstop) so the
+    /// next park lays the monitors out side-by-side from scratch.
+    private func clearSavedMacOSOrigins() {
+        var monitors = arrangement.monitors
+        for i in monitors.indices {
+            monitors[i].macOSOriginX = nil
+            monitors[i].macOSOriginY = nil
+        }
+        arrangement = Arrangement(version: Arrangement.currentVersion,
+            monitorCount: arrangement.monitorCount, billboardYawOnly: arrangement.billboardYawOnly,
+            monitors: monitors, compositorOriginX: nil, compositorOriginY: nil)
+        arrangementStore.save(arrangement)
+    }
+
+    /// Would a virtual monitor placed at (x,y) with size w×h (CG global points,
+    /// top-left space) overlap any real display's rect? Used to reject a stale
+    /// saved origin on restore.
+    private func originOverlapsReal(x: Int, y: Int, w: Int, h: Int, realRects: [CGRect]) -> Bool {
+        let r = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
+        return realRects.contains { $0.intersects(r) }
+    }
+
+    /// POC 4J-2b — snapshot the CURRENT macOS desktop origins of our content
+    /// monitors + the compositor and persist them into the arrangement
+    /// (debounced). Called both after our own park settles and when the reconfig
+    /// callback sees the user drag one of our monitors in System Settings. AR-
+    /// side fields (x/y/z/scale) are carried through untouched. No-ops if
+    /// nothing actually moved so it can be called freely.
+    private func captureAndSaveMacOSOrigins(reason: String) {
+        guard let comp = compositorDisplay, !contentDisplays.isEmpty else { return }
+        var monitors: [MonitorConfig] = []
+        var changed = false
+        for (i, vd) in contentDisplays.enumerated() {
+            let index = i + 1
+            let origin = CGDisplayBounds(vd.displayID).origin
+            let ox = Int(origin.x.rounded()), oy = Int(origin.y.rounded())
+            var cfg = arrangement.monitors.first { $0.index == index }
+                ?? MonitorConfig(index: index, serial: contentSerial(forIndex: index),
+                                 widthPoints: defaultMonitorWidthPoints,
+                                 heightPoints: defaultMonitorHeightPoints,
+                                 x: 0, y: 0, z: wallDepth, scale: 1.0)
+            if cfg.macOSOriginX != ox || cfg.macOSOriginY != oy { changed = true }
+            cfg.macOSOriginX = ox
+            cfg.macOSOriginY = oy
+            monitors.append(cfg)
+        }
+        let compOrigin = CGDisplayBounds(comp.displayID).origin
+        let cx = Int(compOrigin.x.rounded()), cy = Int(compOrigin.y.rounded())
+        if arrangement.compositorOriginX != cx || arrangement.compositorOriginY != cy { changed = true }
+        guard changed else { return }
+        arrangement = Arrangement(version: Arrangement.currentVersion,
+            monitorCount: monitors.count, billboardYawOnly: arrangement.billboardYawOnly,
+            monitors: monitors, compositorOriginX: cx, compositorOriginY: cy)
+        arrangementStore.save(arrangement)
+        poc4jLog("config", "saved macOS desktop origins (\(reason)): " +
+            "\(monitors.map { "#\($0.index)@(\($0.macOSOriginX ?? 0),\($0.macOSOriginY ?? 0))" }) " +
+            "comp=(\(cx),\(cy))")
+    }
+
+    /// POC 4J-2b — the user dragged one of our virtual monitors in System
+    /// Settings → Displays: remember the new desktop origins. Called at the tail
+    /// of the reconfig callback, AFTER attachToGlasses() has run its guardian —
+    /// so a scramble-replay burst (which sets guardianInFlight and will be
+    /// corrected) is excluded and never pollutes the saved layout.
+    private func captureUserRearrangementIfNeeded(display: CGDirectDisplayID,
+                                                  flags: CGDisplayChangeSummaryFlags) {
+        guard flags.contains(.movedFlag), isOwnVirtualDisplay(display) else { return }
+        // Only once the mirror path is fully live and settled. During
+        // attach/park/guardian our OWN transactions emit .moved events for the
+        // same displays — those must not be read back as user intent.
+        guard renderWindow != nil, mirrorConfigured, virtualsParked else { return }
+        guard !guardianInFlight, !originWriteInFlight else {
+            poc4jLog("config", "move of own virtual id=\(display) ignored — our own transaction settling")
+            return
+        }
+        captureAndSaveMacOSOrigins(reason: "user rearrange (moved id=\(display))")
     }
 
     /// Glasses hardware-mirror the compositor virtual (probe 5: DCP-level
@@ -1490,6 +1657,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         mirrorConfigured = false
         virtualsParked = false
+        parkAttempts = 0
+        originWriteInFlight = false
         rendererConfigured = false
 
         // Probe 10 sharp edge: these references ARE the displays' lifetimes,
@@ -1589,5 +1758,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         attachToGlasses()
+
+        // POC 4J-2b: after attach's guardian has had its say, a .moved on one
+        // of our own virtual displays that we DIDN'T cause is the user
+        // rearranging monitors in System Settings — remember it. Ordered AFTER
+        // attachToGlasses so a scramble replay (which the guardian corrects,
+        // setting guardianInFlight) is excluded from being saved as intent.
+        captureUserRearrangementIfNeeded(display: display, flags: flags)
     }
 }
