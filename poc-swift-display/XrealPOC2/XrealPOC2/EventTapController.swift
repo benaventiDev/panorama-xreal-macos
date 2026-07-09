@@ -40,6 +40,7 @@ enum HotkeyAction {
     case recenterWall                  // ⌘⌥R  (keyCode 15) — rigid group recenter
     case toggleBillboard               // ⌘⌥B  (keyCode 11)
     case toggleMoveMode                // ⌘⌥M  (keyCode 46)
+    case identify                      // ⌘⌥I  (keyCode 34) — identify monitors overlay
     case selectMonitor(Int)            // ⌘⌥1/2/3
     case nudge(dx: Int, dy: Int, coarse: Bool) // ⌘⌥arrows (+⇧ = coarse)
 }
@@ -311,6 +312,7 @@ final class EventTapController {
         case 15 where !shift: action = .recenterWall    // R — rigid group recenter
         case 11 where !shift: action = .toggleBillboard // B
         case 46 where !shift: action = .toggleMoveMode  // M
+        case 34 where !shift: action = .identify        // I
         case 18 where !shift: action = .selectMonitor(1) // 1
         case 19 where !shift: action = .selectMonitor(2) // 2
         case 20 where !shift: action = .selectMonitor(3) // 3

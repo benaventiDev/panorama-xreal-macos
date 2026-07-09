@@ -5,6 +5,7 @@
 
 import Metal
 import MetalKit
+import QuartzCore
 import simd
 
 /// POC 4J-2 — one floating virtual monitor in the AR scene. Each has its own
@@ -46,6 +47,11 @@ class Renderer: NSObject, MTKViewDelegate {
     var ipd: Float = 0.063
     var frameCount: Int = 0
 
+    // POC 4J-3b — a rolling render FPS (EMA) surfaced in the Settings About tab.
+    // Cheap; updated once per draw. AV-6 keeps the authoritative timing in the log.
+    private(set) var measuredFPS: Double = 0
+    private var lastDrawTime: CFTimeInterval = 0
+
     // POC 4J-2 — the monitors currently in the scene, index-ordered. Populated
     // by AppDelegate from the loaded/derived arrangement once the virtual
     // displays exist. `selectedIndex` (1-based) is the target of the resize /
@@ -72,8 +78,40 @@ class Renderer: NSObject, MTKViewDelegate {
     private let maxQuadScale: Float = 10.0
     /// Selection-highlight border thickness, in world metres, added around the
     /// selected monitor. Constant thickness regardless of monitor size.
-    private let borderMargin: Float = 0.03
+    private let borderMargin: Float = 0.012
     private let highlightColor = SIMD4<Float>(0.15, 0.95, 0.55, 1.0) // vivid green frame
+
+    // POC 4J-3b (Task 0.1) — the selection highlight no longer persists. Selecting
+    // a monitor (⌘⌥1/2/3 or menu) flashes the green border for `selectionHold`
+    // seconds, then fades over `selectionFade` seconds to nothing. Move Mode still
+    // shows a persistent border (see draw()). Stamped in selectMonitor().
+    private var selectionShownAt: CFTimeInterval = 0
+    private let selectionHold: Double = 1.0
+    private let selectionFade: Double = 0.4
+
+    // POC 4J-3b (Task 0.3) — "Identify Monitors": a big numeral rendered on each
+    // monitor in AR (selected one in the highlight colour), all fading after a few
+    // seconds. Triggered by the command layer (hotkey / menu / settings button).
+    private var identifyShownAt: CFTimeInterval = 0
+    private let identifyHold: Double = 3.0
+    private let identifyFade: Double = 0.8
+
+    // POC 4J-3b (Task 3) — first-run in-AR tutorial caption naming the three
+    // essentials, shown once at the end of onboarding, then fading away.
+    private var tutorialShownAt: CFTimeInterval = 0
+    private let tutorialHold: Double = 7.0
+    private let tutorialFade: Double = 1.0
+    /// Stacked as separate lines in AR (one quad each) so the caption stays
+    /// legible within the ~38° horizontal FoV. ⌘⌥ glyphs are literal.
+    private let tutorialLines = [
+        "\u{2318}\u{2325}R   Recenter",
+        "\u{2318}\u{2325}M   Move Mode",
+        "\u{2318}\u{2325}I   Identify monitors",
+        "Menu-bar icon for the rest",
+    ]
+
+    /// Renders the identify numerals + tutorial caption to textures (cached).
+    private var textFactory: TextTextureFactory!
 
     // POC 4J-3a — Move Mode. While active, the selected monitor's border
     // switches to a distinct color and thickens so it's unmistakable that the
@@ -126,6 +164,17 @@ class Renderer: NSObject, MTKViewDelegate {
         pipelineDesc.vertexFunction = vertFunc
         pipelineDesc.fragmentFunction = fragFunc
         pipelineDesc.colorAttachments[0].pixelFormat = metalKitView.colorPixelFormat
+        // POC 4J-3b — standard (straight) alpha blending so the in-AR overlays
+        // (identify numerals, tutorial caption) and the fading selection border
+        // composite over the monitor content. Existing content/border draws use
+        // alpha 1 over a black background, so their output is unchanged.
+        pipelineDesc.colorAttachments[0].isBlendingEnabled = true
+        pipelineDesc.colorAttachments[0].rgbBlendOperation = .add
+        pipelineDesc.colorAttachments[0].alphaBlendOperation = .add
+        pipelineDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        pipelineDesc.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
+        pipelineDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        pipelineDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
 
         do {
             self.pipelineState = try device.makeRenderPipelineState(descriptor: pipelineDesc)
@@ -204,6 +253,8 @@ class Renderer: NSObject, MTKViewDelegate {
         self.samplerState = sampler
 
         super.init()
+
+        self.textFactory = TextTextureFactory(device: device)
     }
 
     // MARK: - POC 4J-2 monitor management
@@ -258,7 +309,54 @@ class Renderer: NSObject, MTKViewDelegate {
             return
         }
         selectedIndex = index
+        selectionShownAt = CACurrentMediaTime()   // flash-and-fade (Task 0.1)
         print("Selected monitor \(index)")
+    }
+
+    // MARK: - POC 4J-3b overlays + absolute placement
+
+    /// Trigger the "Identify Monitors" overlay (Task 0.3) — big numerals on each
+    /// monitor in AR, fading after a few seconds. Purely visual.
+    func identify() {
+        identifyShownAt = CACurrentMediaTime()
+        print("Identify monitors — showing numerals")
+    }
+
+    /// Show the first-run tutorial caption in AR once (Task 3), then let it fade.
+    func showTutorial() {
+        tutorialShownAt = CACurrentMediaTime()
+        print("Tutorial overlay shown")
+    }
+
+    /// POC 4J-3b — set the selected/other monitor's ABSOLUTE on-wall position
+    /// (Settings X/Y steppers). Same depth clamp as nudge; persists.
+    func setMonitorPosition(index: Int, x: Float, y: Float) {
+        guard let m = monitors.first(where: { $0.index == index }) else { return }
+        m.worldPosition.x = x
+        m.worldPosition.y = y
+        if m.worldPosition.z > minQuadZ { m.worldPosition.z = minQuadZ }
+        print(String(format: "Monitor %d position set: (x=%+.2f, y=%+.2f) m", index, x, y))
+        onArrangementChanged?()
+    }
+
+    /// POC 4J-3b — set a monitor's ABSOLUTE scale (Settings size stepper), clamped.
+    func setMonitorScale(index: Int, _ scale: Float) {
+        guard let m = monitors.first(where: { $0.index == index }) else { return }
+        m.scale = max(minQuadScale, min(maxQuadScale, scale))
+        print(String(format: "Monitor %d scale set: %.2fx", index, m.scale))
+        onArrangementChanged?()
+    }
+
+    /// Linear flash-and-fade weight for a timed overlay: 1 during `hold`, ramping
+    /// to 0 across `fade`, then 0. Returns 0 if never shown.
+    private func overlayAlpha(shownAt: CFTimeInterval, hold: Double, fade: Double,
+                              now: CFTimeInterval) -> Float {
+        guard shownAt > 0 else { return 0 }
+        let age = now - shownAt
+        if age < 0 { return 0 }
+        if age <= hold { return 1 }
+        if age <= hold + fade { return Float(1.0 - (age - hold) / fade) }
+        return 0
     }
 
     private var selectedMonitor: VirtualMonitor? {
@@ -508,6 +606,25 @@ class Renderer: NSObject, MTKViewDelegate {
             (MTLViewport(originX: halfW, originY: 0, width: halfW, height: h, znear: 0, zfar: 1), rightView),
         ]
 
+        // POC 4J-3b — overlay fade weights, computed once per frame. Move Mode
+        // keeps a persistent border; otherwise selection flashes then fades.
+        let now = CACurrentMediaTime()
+        if lastDrawTime > 0 {
+            let dt = now - lastDrawTime
+            if dt > 0 {
+                let inst = 1.0 / dt
+                measuredFPS = measuredFPS == 0 ? inst : measuredFPS * 0.9 + inst * 0.1
+            }
+        }
+        lastDrawTime = now
+        let selectionAlpha: Float = moveModeActive ? 1.0
+            : overlayAlpha(shownAt: selectionShownAt, hold: selectionHold,
+                           fade: selectionFade, now: now)
+        let identifyAlpha = overlayAlpha(shownAt: identifyShownAt, hold: identifyHold,
+                                         fade: identifyFade, now: now)
+        let tutorialAlpha = overlayAlpha(shownAt: tutorialShownAt, hold: tutorialHold,
+                                         fade: tutorialFade, now: now)
+
         for eye in eyes {
             encoder.setViewport(eye.viewport)
             let vp = projection * eye.view
@@ -516,13 +633,14 @@ class Renderer: NSObject, MTKViewDelegate {
                 let heightM = baseMonitorHeight * m.scale
                 let base = translationMatrix(m.worldPosition) * billboardRotation
 
-                if m.index == selectedIndex {
-                    // Highlight frame: a slightly larger white quad behind the
-                    // content, tinted with the highlight color. In Move Mode the
-                    // frame is thicker and orange so it's obvious the monitor is
-                    // being manipulated (4J-3a).
-                    let margin = moveModeActive ? borderMargin * 1.8 : borderMargin
-                    let color = moveModeActive ? moveHighlightColor : highlightColor
+                if m.index == selectedIndex && selectionAlpha > 0 {
+                    // Highlight frame: a slightly larger quad behind the content,
+                    // tinted with the highlight colour. Move Mode = persistent,
+                    // orange, slim (4J-3b Task 0.2); selection = green, fading
+                    // (Task 0.1). Alpha in the tint drives the fade.
+                    let margin = moveModeActive ? borderMargin * 1.1 : borderMargin
+                    let rgb = moveModeActive ? moveHighlightColor : highlightColor
+                    let color = SIMD4<Float>(rgb.x, rgb.y, rgb.z, selectionAlpha)
                     let borderModel = base * scaleMatrix(widthM + 2 * margin,
                                                          heightM + 2 * margin, 1)
                     drawQuad(encoder: encoder, mvp: vp * borderModel,
@@ -533,6 +651,44 @@ class Renderer: NSObject, MTKViewDelegate {
                 let fragmentTexture = m.capture?.latestTexture() ?? texture
                 drawQuad(encoder: encoder, mvp: vp * contentModel,
                          texture: fragmentTexture, tint: SIMD4<Float>(1, 1, 1, 1))
+            }
+
+            // Identify overlay (Task 0.3) — a big numeral centred on each monitor,
+            // selected one in the highlight colour, all fading together.
+            if identifyAlpha > 0 {
+                for m in monitors {
+                    guard let numTex = textFactory.texture(for: "\(m.index)") else { continue }
+                    let heightM = baseMonitorHeight * m.scale * 0.55
+                    let widthM = heightM * Float(numTex.width) / Float(numTex.height)
+                    let model = translationMatrix(m.worldPosition) * billboardRotation
+                        * scaleMatrix(widthM, heightM, 1)
+                    let rgb = (m.index == selectedIndex) ? highlightColor : SIMD4<Float>(1, 1, 1, 1)
+                    drawQuad(encoder: encoder, mvp: vp * model, texture: numTex,
+                             tint: SIMD4<Float>(rgb.x, rgb.y, rgb.z, identifyAlpha))
+                }
+            }
+
+            // Tutorial caption (Task 3) — stacked lines, front-and-centre,
+            // billboarded, fading after the hold.
+            if tutorialAlpha > 0 {
+                let lineH: Float = 0.085
+                let gap: Float = 0.04
+                let maxW: Float = 1.0
+                let count = tutorialLines.count
+                let totalH = Float(count) * lineH + Float(count - 1) * gap
+                for (i, line) in tutorialLines.enumerated() {
+                    guard let t = textFactory.texture(for: line, fontSize: 96) else { continue }
+                    let ratio = Float(t.width) / Float(t.height)
+                    var lh = lineH
+                    var lw = lineH * ratio
+                    if lw > maxW { lw = maxW; lh = maxW / ratio }
+                    let y = totalH / 2 - lineH / 2 - Float(i) * (lineH + gap)
+                    let pos = SIMD3<Float>(0, y - 0.25, -1.4)
+                    let model = translationMatrix(pos) * billboardRotation
+                        * scaleMatrix(lw, lh, 1)
+                    drawQuad(encoder: encoder, mvp: vp * model, texture: t,
+                             tint: SIMD4<Float>(1, 1, 1, tutorialAlpha))
+                }
             }
         }
 

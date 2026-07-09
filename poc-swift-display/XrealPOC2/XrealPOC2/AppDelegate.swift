@@ -6,6 +6,8 @@
 import Cocoa
 import CoreGraphics
 import IOKit
+import ServiceManagement
+import SwiftUI
 import simd
 
 // All POC log lines route through pocLog so we can see ordering and timing
@@ -256,9 +258,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // reference §B2). Live-updates from the attach state machine.
     private var menuBar: MenuBarController?
 
-    // POC 4J-3a: placeholder Settings window (4J-3b fills it). Held so it isn't
-    // deallocated while open.
+    // POC 4J-3b: the tabbed Settings window (SwiftUI, hosted). Held so it isn't
+    // deallocated while open; the model is kept in sync via reload().
     private var settingsWindow: NSWindow?
+    private var settingsModel: SettingsModel?
+
+    // POC 4J-3b (Task 3): the first-run welcome window + a latch so attach can
+    // defer to the onboarding flow.
+    private var firstRunWindow: NSWindow?
+    private var pendingFirstRun = false
 
     // POC 4J-3a Move Mode. While active the mouse is captured (decoupled from
     // the cursor) and drives the selected monitor; the renderer draws an
@@ -267,7 +275,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // called from teardown/quit as well as the explicit toggles.
     private var moveModeActive = false
     /// Pointer sensitivity: world metres per point of captured mouse motion.
-    private let moveModeMetersPerPoint: Float = 0.0016
+    /// POC 4J-3b — user-adjustable from Settings (Tracking tab), persisted.
+    private let moveSensitivityKey = "moveModeSensitivity"
+    private let defaultMoveSensitivity: Float = 0.0016
+    var moveModeSensitivity: Float {
+        get {
+            (UserDefaults.standard.object(forKey: moveSensitivityKey) as? Double)
+                .map(Float.init) ?? defaultMoveSensitivity
+        }
+        set { UserDefaults.standard.set(Double(newValue), forKey: moveSensitivityKey) }
+    }
+
+    // POC 4J-3b (Task 2) — named layout slots, persisted beside arrangement.json.
+    private let layoutStore = LayoutStore()
+    private var layouts: [Layout] = []
 
     // Attach state-machine latches. virtualsParked: the post-creation
     // normalization/parking transaction ran (26.5 hijacks the Samsung into
@@ -369,7 +390,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         eventTap.moveDeltaHandler = { [weak self] dx, dy in
             guard let self else { return }
-            let k = self.moveModeMetersPerPoint
+            let k = self.moveModeSensitivity
             // Pointer: +x right, +y DOWN (screen space). Wall: +y UP → negate.
             self.commands.moveSelected(dx: Float(dx) * k, dy: Float(-dy) * k)
         }
@@ -391,11 +412,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // side-by-side layout) BEFORE attach so the virtual-display count and
         // per-monitor resolutions are known when creation begins. The count is
         // capped at what SCK routing supports (maxMonitors).
-        let loaded = arrangementStore.load()
-        let count = min(maxMonitors, max(1, loaded?.monitorCount ?? defaultMonitorCount))
+        layouts = layoutStore.load()
+
+        // "Restore last layout on connect" (Settings, default on) gates whether
+        // the saved arrangement is applied at launch.
+        let savedOnDisk = arrangementStore.load()
+        let loaded = restoreOnConnect ? savedOnDisk : nil
+
+        // POC 4J-3b (Task 3) — first run = nothing saved on disk AND onboarding
+        // not completed. Auto-create just Monitor 1 and show the welcome flow;
+        // otherwise honour the saved/target count.
+        let isFirstRun = (savedOnDisk == nil) && !firstRunComplete
+        let count = isFirstRun ? 1
+            : min(maxMonitors, max(1, loaded?.monitorCount ?? defaultMonitorCount))
         targetMonitorCount = count
         arrangement = normalizedArrangement(loaded, count: count)
-        poc4jLog("config", "target monitor count = \(targetMonitorCount)")
+        poc4jLog("config", "target monitor count = \(targetMonitorCount) " +
+            "(firstRun=\(isFirstRun) restoreOnConnect=\(restoreOnConnect))")
+        pendingFirstRun = isFirstRun
 
         // FIX-1 Step 1 — baseline fingerprint of every display at launch,
         // before any guardian/attach activity touches the arrangement.
@@ -438,6 +472,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         CGDisplayRegisterReconfigurationCallback(displayReconfigCallback, nil)
         pocLog("registered display reconfig callback")
         attachToGlasses()
+
+        // POC 4J-3b (Task 3) — show onboarding after everything else is wired.
+        if pendingFirstRun {
+            showFirstRunWindow()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -572,10 +611,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             "billboard=\(arrangement.billboardYawOnly ? "yawOnly" : "full")")
     }
 
-    /// Rebuild `arrangement` from the renderer's live state + the displays'
-    /// identities and save it (debounced). Invoked on every persistable change.
-    private func scheduleArrangementSave() {
-        guard let renderer = currentGameViewController?.renderer else { return }
+    /// Build a fresh Arrangement from the renderer's live state + the displays'
+    /// identities, carrying the macOS desktop origins + resolutions through from
+    /// the current `arrangement`. nil if the renderer isn't up. Used both for the
+    /// debounced save and for capturing the current layout into a slot.
+    private func rebuildArrangementFromRenderer() -> Arrangement? {
+        guard let renderer = currentGameViewController?.renderer else { return nil }
         let snapshot = renderer.arrangementSnapshot()
         var monitors: [MonitorConfig] = []
         for (i, _) in contentDisplays.enumerated() {
@@ -596,11 +637,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 macOSOriginX: base?.macOSOriginX,
                 macOSOriginY: base?.macOSOriginY))
         }
-        arrangement = Arrangement(version: Arrangement.currentVersion,
+        return Arrangement(version: Arrangement.currentVersion,
             monitorCount: monitors.count, billboardYawOnly: renderer.isBillboardYawOnly,
             monitors: monitors,
             compositorOriginX: arrangement.compositorOriginX,
             compositorOriginY: arrangement.compositorOriginY)
+    }
+
+    /// Rebuild `arrangement` from the renderer's live state + the displays'
+    /// identities and save it (debounced). Invoked on every persistable change.
+    private func scheduleArrangementSave() {
+        guard let a = rebuildArrangementFromRenderer() else { return }
+        arrangement = a
         arrangementStore.save(arrangement)
     }
 
@@ -1574,6 +1622,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         window.backgroundColor = .black
         window.hasShadow = false
         window.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+        // POC 4J-3b — keep the stereo render on the compositor no matter what the
+        // WindowServer does with other windows. `.stationary` exempts it from
+        // Exposé / Mission Control AND from macOS's "Click wallpaper to reveal
+        // desktop" shove (Sonoma+), which otherwise slid this window aside and
+        // left the glasses showing the compositor's bare desktop. `.canJoinAllSpaces`
+        // keeps it present on every Space; `.ignoresCycle` hides it from ⌘`.
+        window.collectionBehavior = [.stationary, .canJoinAllSpaces, .ignoresCycle,
+                                     .fullScreenAuxiliary]
 
         // Move the GameViewController off the storyboard window and onto
         // ours so the existing MTKView + Renderer instance (with the wired
@@ -1639,6 +1695,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case .recenterWall:         commands.recenterWall()
         case .toggleBillboard:      commands.toggleBillboard()
         case .toggleMoveMode:       commands.toggleMoveMode()
+        case .identify:             commands.identifyMonitors()
         case .selectMonitor(let n): commands.selectMonitor(n)
         case .nudge(let dx, let dy, let coarse):
             commands.nudge(dx: dx, dy: dy, coarse: coarse)
@@ -1839,29 +1896,258 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar?.refresh()
     }
 
-    /// Open the placeholder Settings window (4J-3b fills it with the real
-    /// tabbed panel). Brings the app forward so the window is visible.
+    /// Open the tabbed Settings window (SwiftUI, hosted). Live-applies via the
+    /// command layer; every change persists through the existing stores.
     func openSettings() {
         if settingsWindow == nil {
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 460, height: 300),
-                styleMask: [.titled, .closable, .miniaturizable],
-                backing: .buffered, defer: false)
+            let model = SettingsModel(app: self, commands: commands)
+            settingsModel = model
+            let hosting = NSHostingController(rootView: SettingsView(model: model))
+            let window = NSWindow(contentViewController: hosting)
             window.title = "XrealPOC2 Settings"
+            window.styleMask = [.titled, .closable, .miniaturizable]
             window.isReleasedWhenClosed = false
+            window.setContentSize(NSSize(width: 560, height: 520))
             window.center()
-            let label = NSTextField(labelWithString:
-                "Settings — coming in POC 4J-3b.\n\nThe native tabbed panel (Displays · Layouts · " +
-                "Tracking · Quality) is the next session.\nFor now everything lives in the menu bar " +
-                "and the ⌘⌥ hotkeys.")
-            label.alignment = .center
-            label.frame = NSRect(x: 20, y: 20, width: 420, height: 260)
-            label.maximumNumberOfLines = 0
-            window.contentView?.addSubview(label)
             settingsWindow = window
         }
+        settingsModel?.reload()
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Curated resolution presets (design reference §B3 — a fixed list, not
+    /// free-form). Point sizes; HiDPI backing is 2× (see makeVirtualDisplay).
+    static let curatedResolutions: [(label: String, width: Int, height: Int)] = [
+        ("5120 × 1440  (ultrawide)", 5120, 1440),
+        ("3840 × 1080  (ultrawide)", 3840, 1080),
+        ("2560 × 1440", 2560, 1440),
+        ("1920 × 1080", 1920, 1080),
+    ]
+
+    /// Reveal /tmp/XrealPOC2.log in Finder (About tab).
+    func revealLogFile() {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: "/tmp/XrealPOC2.log")])
+    }
+
+    /// "Run setup again" (About tab) — clear the flag and reopen onboarding.
+    func runSetupAgain() {
+        firstRunComplete = false
+        showFirstRunWindow()
+    }
+
+    /// True once the mirror path is live (used by the first-run "connect" step).
+    var isAttached: Bool { renderWindow != nil && mirrorConfigured }
+
+    // MARK: - POC 4J-3b first-run window (Task 3)
+
+    func showFirstRunWindow() {
+        if firstRunWindow == nil {
+            let hosting = NSHostingController(rootView: FirstRunView(model: FirstRunModel(app: self)))
+            let window = NSWindow(contentViewController: hosting)
+            window.title = "Welcome"
+            window.styleMask = [.titled, .closable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            firstRunWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        firstRunWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Finish (or skip) onboarding: latch the flag, close the window, and — when
+    /// finished normally — show the brief in-AR tutorial overlay.
+    func completeFirstRun(showTutorial: Bool) {
+        firstRunComplete = true
+        firstRunWindow?.close()
+        firstRunWindow = nil
+        if showTutorial { activeRenderer?.showTutorial() }
+        poc4jLog("config", "first-run complete (tutorial=\(showTutorial))")
+    }
+
+    // MARK: - POC 4J-3b Settings-backed preferences
+
+    private let restoreOnConnectKey = "restoreLayoutOnConnect"
+    /// "Restore last layout on connect" (Settings Layouts tab, default on). When
+    /// off, launch ignores the saved arrangement and starts from defaults.
+    var restoreOnConnect: Bool {
+        get { UserDefaults.standard.object(forKey: restoreOnConnectKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: restoreOnConnectKey) }
+    }
+
+    private let firstRunKey = "firstRunComplete"
+    /// Set once the onboarding flow finishes (or is skipped); gates the welcome
+    /// window at launch. "Run setup again" (Settings) resets it.
+    var firstRunComplete: Bool {
+        get { UserDefaults.standard.bool(forKey: firstRunKey) }
+        set { UserDefaults.standard.set(newValue, forKey: firstRunKey) }
+    }
+
+    /// Launch at login via SMAppService (no stored flag — the service is the
+    /// source of truth). Failures are logged, not fatal.
+    var launchAtLogin: Bool {
+        get { SMAppService.mainApp.status == .enabled }
+        set {
+            do {
+                if newValue { try SMAppService.mainApp.register() }
+                else { try SMAppService.mainApp.unregister() }
+                poc4jLog("config", "launch-at-login -> \(newValue)")
+            } catch {
+                poc4jLog("config", "*** launch-at-login toggle failed: \(error) ***")
+            }
+        }
+    }
+
+    /// Set a monitor's resolution preset. Persisted into the arrangement; applied
+    /// when the display is (re)created at next attach/replug/relaunch (user
+    /// decision — no live recreation of the tested topology mid-session).
+    func setMonitorResolution(index: Int, width: Int, height: Int) {
+        ensureArrangementCovers(count: index)
+        var monitors = arrangement.monitors
+        guard let i = monitors.firstIndex(where: { $0.index == index }) else { return }
+        monitors[i].widthPoints = width
+        monitors[i].heightPoints = height
+        arrangement = Arrangement(version: Arrangement.currentVersion,
+            monitorCount: arrangement.monitorCount, billboardYawOnly: arrangement.billboardYawOnly,
+            monitors: monitors, compositorOriginX: arrangement.compositorOriginX,
+            compositorOriginY: arrangement.compositorOriginY)
+        arrangementStore.save(arrangement)
+        poc4jLog("config", "monitor #\(index) resolution set to \(width)×\(height) (applies on reconnect)")
+        refreshMenuState()
+    }
+
+    // MARK: - POC 4J-3b layout slots (Task 2)
+
+    /// (id, name) pairs for the menu-bar submenu + settings table.
+    var layoutList: [(id: UUID, name: String)] { layouts.map { ($0.id, $0.name) } }
+
+    var canSaveLayout: Bool { layouts.count < LayoutStore.maxSlots }
+
+    /// Capture the current arrangement (AR placement + macOS origins + count +
+    /// resolutions) into a new named slot.
+    func saveCurrentLayout(name: String) {
+        guard canSaveLayout else {
+            poc4jLog("config", "save layout ignored — at slot cap (\(LayoutStore.maxSlots))")
+            return
+        }
+        let snap = rebuildArrangementFromRenderer() ?? arrangement!
+        layouts.append(Layout(id: UUID(), name: name, arrangement: snap))
+        layoutStore.save(layouts)
+        refreshMenuState()
+        poc4jLog("config", "saved layout '\(name)' (count=\(snap.monitorCount))")
+    }
+
+    /// Apply a saved slot: step the monitor count via the tested add/remove
+    /// machinery, push every monitor's AR placement + billboard from the slot,
+    /// then re-park so the macOS desktop order follows too.
+    func applyLayout(id: UUID) {
+        guard let layout = layouts.first(where: { $0.id == id }) else { return }
+        let target = layout.arrangement
+        let count = min(maxMonitors, max(1, target.monitorCount))
+
+        // Seed the arrangement (resolutions + saved macOS origins) BEFORE the
+        // count change so any newly-created display is parked with the slot's
+        // identity, then step the count.
+        arrangement = normalizedArrangement(target, count: count)
+        setMonitorCount(count)
+
+        // Force AR placement + billboard from the slot (per-monitor so live
+        // captures aren't disturbed). These fire onArrangementChanged → save.
+        if let r = activeRenderer {
+            for m in target.monitors where m.index <= count {
+                r.setMonitorPosition(index: m.index, x: m.x, y: m.y)
+                r.setMonitorScale(index: m.index, m.scale)
+            }
+            r.billboardMode = target.billboardYawOnly ? .yawOnly : .full
+        }
+
+        // Re-seed (the per-monitor saves above rebuilt `arrangement` from the
+        // renderer, which preserves origins) then re-park so the desktop order
+        // matches the slot. Same path add/remove already uses.
+        arrangement = normalizedArrangement(target, count: count)
+        arrangementStore.save(arrangement)
+        virtualsParked = false
+        parkAttempts = 0
+        advanceTopologyGate(by: 0.6)
+        refreshMenuState()
+        poc4jLog("config", "applied layout '\(layout.name)' (count=\(count))")
+    }
+
+    func renameLayout(id: UUID, to name: String) {
+        guard let i = layouts.firstIndex(where: { $0.id == id }) else { return }
+        layouts[i].name = name
+        layoutStore.save(layouts)
+        refreshMenuState()
+    }
+
+    func deleteLayout(id: UUID) {
+        layouts.removeAll { $0.id == id }
+        layoutStore.save(layouts)
+        refreshMenuState()
+    }
+
+    // MARK: - POC 4J-3b settings snapshot (read model)
+
+    struct MonitorSettings: Identifiable {
+        var id: Int { index }
+        var index: Int
+        var enabled: Bool
+        var isTail: Bool        // the last enabled — the only removable one
+        var canEnable: Bool     // the next empty slot — the only addable one
+        var widthPoints: Int
+        var heightPoints: Int
+        var x: Float
+        var y: Float
+        var scale: Float
+    }
+
+    struct SettingsSnapshot {
+        var monitors: [MonitorSettings]
+        var maxMonitors: Int
+        var attached: Bool
+        var billboardFull: Bool
+        var restoreOnConnect: Bool
+        var launchAtLogin: Bool
+        var moveSensitivity: Float
+        var statusText: String
+        var appVersion: String
+        var logPath: String
+        var renderFPS: Double
+        var layouts: [(id: UUID, name: String)]
+    }
+
+    /// Everything the Settings window renders, read fresh from live state.
+    var settingsSnapshot: SettingsSnapshot {
+        let attached = renderWindow != nil && mirrorConfigured
+        let count = contentDisplays.isEmpty ? targetMonitorCount : contentDisplays.count
+        let r = activeRenderer
+        var mons: [MonitorSettings] = []
+        for n in 1...maxMonitors {
+            let cfg = arrangement?.monitors.first { $0.index == n }
+            let live = r?.monitors.first { $0.index == n }
+            mons.append(MonitorSettings(
+                index: n,
+                enabled: n <= count,
+                isTail: n == count,
+                canEnable: n == count + 1,
+                widthPoints: cfg?.widthPoints ?? defaultMonitorWidthPoints,
+                heightPoints: cfg?.heightPoints ?? defaultMonitorHeightPoints,
+                x: live?.worldPosition.x ?? cfg?.x ?? 0,
+                y: live?.worldPosition.y ?? cfg?.y ?? 0,
+                scale: live?.scale ?? cfg?.scale ?? 1.0))
+        }
+        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
+        let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "?"
+        return SettingsSnapshot(
+            monitors: mons, maxMonitors: maxMonitors, attached: attached,
+            billboardFull: r.map { !$0.isBillboardYawOnly } ?? false,
+            restoreOnConnect: restoreOnConnect, launchAtLogin: launchAtLogin,
+            moveSensitivity: moveModeSensitivity,
+            statusText: menuState.statusText,
+            appVersion: "\(version) (\(build))",
+            logPath: "/tmp/XrealPOC2.log",
+            renderFPS: r?.measuredFPS ?? 0,
+            layouts: layoutList)
     }
 
     /// Re-assert the render window's frame from the compositor's CURRENT

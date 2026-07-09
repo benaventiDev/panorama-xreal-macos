@@ -123,6 +123,38 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         billboard.state = state.billboardFull ? .on : .off
         menu.addItem(billboard)
 
+        // Identify Monitors (⌘⌥I) — macOS display-identify analogue.
+        menu.addItem(action(#selector(identify), "Identify Monitors", key: "i",
+                            mods: [.command, .option], enabled: state.attached))
+
+        menu.addItem(.separator())
+
+        // Layouts submenu (Immersed "Screen Configuration Slots").
+        let layoutsItem = NSMenuItem(title: "Layouts", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        let list = app?.layoutList ?? []
+        if list.isEmpty {
+            let none = NSMenuItem(title: "No saved layouts", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            submenu.addItem(none)
+        } else {
+            for layout in list {
+                let item = NSMenuItem(title: layout.name,
+                                      action: #selector(applyLayoutItem(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = layout.id
+                submenu.addItem(item)
+            }
+        }
+        submenu.addItem(.separator())
+        let save = NSMenuItem(title: "Save Current as Layout…",
+                              action: #selector(saveLayout), keyEquivalent: "")
+        save.target = self
+        save.isEnabled = state.attached && (app?.canSaveLayout ?? false)
+        submenu.addItem(save)
+        layoutsItem.submenu = submenu
+        menu.addItem(layoutsItem)
+
         menu.addItem(.separator())
 
         menu.addItem(action(#selector(openSettings), "Settings…", key: ",",
@@ -155,6 +187,27 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func recenter() { commands.recenterWall() }
     @objc private func toggleMoveMode() { commands.toggleMoveMode() }
+    @objc private func identify() { commands.identifyMonitors() }
+
+    @objc private func applyLayoutItem(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        commands.applyLayout(id: id)
+    }
+
+    @objc private func saveLayout() {
+        let alert = NSAlert()
+        alert.messageText = "Save Layout"
+        alert.informativeText = "Name this arrangement (AR placement + macOS monitor order)."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        field.stringValue = "Layout"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            commands.saveCurrentLayout(name: field.stringValue)
+        }
+    }
     @objc private func toggleBillboard() { commands.toggleBillboard() }
     @objc private func openSettings() { app?.openSettings() }
     @objc private func quit() { commands.quit() }

@@ -100,6 +100,12 @@ final class AppCommands {
         app?.toggleMoveMode()
     }
 
+    /// Identify monitors (⌘⌥I / menu / settings): flash each monitor's number on
+    /// it in AR, selected one highlighted, all fading after a few seconds.
+    func identifyMonitors() {
+        renderer?.identify()
+    }
+
     // MARK: - Move Mode continuous input (mouse-captured)
 
     /// Mouse-drag move of the selected monitor. Metres already resolved by the
@@ -128,6 +134,37 @@ final class AppCommands {
     func setMonitorCount(_ count: Int) {
         app?.setMonitorCount(count)
     }
+
+    // MARK: - POC 4J-3b Settings (absolute placement, driven by steppers)
+
+    /// Set a monitor's absolute on-wall position (Settings X/Y steppers).
+    func setPosition(index: Int, x: Float, y: Float) {
+        renderer?.setMonitorPosition(index: index, x: x, y: y)
+    }
+
+    /// Set a monitor's absolute scale (Settings size stepper).
+    func setScale(index: Int, _ scale: Float) {
+        renderer?.setMonitorScale(index: index, scale)
+    }
+
+    /// Persist a monitor's resolution preset (applied on reconnect).
+    func setResolution(index: Int, width: Int, height: Int) {
+        app?.setMonitorResolution(index: index, width: width, height: height)
+    }
+
+    /// Recenter a specific monitor (Settings per-row button): select then
+    /// front-center it, reusing the select+R path.
+    func recenterMonitor(index: Int) {
+        renderer?.selectMonitor(index)
+        renderer?.recenterSelectedMonitor()
+    }
+
+    // MARK: - POC 4J-3b layout slots
+
+    func saveCurrentLayout(name: String) { app?.saveCurrentLayout(name: name) }
+    func applyLayout(id: UUID) { app?.applyLayout(id: id) }
+    func renameLayout(id: UUID, to name: String) { app?.renameLayout(id: id, to: name) }
+    func deleteLayout(id: UUID) { app?.deleteLayout(id: id) }
 
     // MARK: - App
 

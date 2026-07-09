@@ -113,17 +113,15 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
             )
         }
 
-        // Belt-and-suspenders: our render window lives on the compositor
-        // virtual, the capture targets the content virtual — so the
-        // recursion case shouldn't physically happen. Excluding our app
-        // anyway costs nothing.
-        let ourApps = content.applications.filter {
-            $0.bundleIdentifier == Bundle.main.bundleIdentifier
-        }
-
+        // POC 4J-3b — do NOT exclude our own app. The render window lives on the
+        // compositor virtual, and capture only ever targets a CONTENT virtual, so
+        // the recursion case can't physically happen. Excluding our app used to be
+        // "free", but it also hid our user-facing windows (Settings, first-run)
+        // when the user drags them onto a content monitor — they'd never show in
+        // AR. Capture everything on the target display so those windows appear.
         let filter = SCContentFilter(
             display: target,
-            excludingApplications: ourApps,
+            excludingApplications: [],
             exceptingWindows: []
         )
 
