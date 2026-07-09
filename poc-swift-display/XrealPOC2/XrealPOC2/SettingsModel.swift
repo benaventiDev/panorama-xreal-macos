@@ -29,6 +29,8 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var logPath = ""
     @Published private(set) var renderFPS: Double = 0
     @Published private(set) var layouts: [LayoutRow] = []
+    // POC 4J-3c — the REAL displays a monitor may mirror (own is offered by the UI).
+    @Published private(set) var mirrorSources: [AppDelegate.MirrorSourceOption] = []
 
     private weak var app: AppDelegate?
     private let commands: AppCommands
@@ -60,6 +62,20 @@ final class SettingsModel: ObservableObject {
         logPath = s.logPath
         renderFPS = s.renderFPS
         layouts = s.layouts.map { LayoutRow(id: $0.id, name: $0.name) }
+        mirrorSources = s.mirrorSources
+    }
+
+    /// POC 4J-3c — refresh ONLY the volatile status fields. The 1 s Settings timer
+    /// calls this instead of `reload()` so it doesn't reassign the `monitors` /
+    /// `mirrorSources` arrays the pickers are bound to — reassigning them mid-
+    /// interaction dismissed the open pop-up before a selection could commit
+    /// (mirror source picker never fired, wear-test 2026-07-09). Full `reload()`
+    /// still runs after every explicit user action.
+    func reloadStatus() {
+        guard let s = app?.settingsSnapshot else { return }
+        attached = s.attached
+        statusText = s.statusText
+        renderFPS = s.renderFPS
     }
 
     // MARK: - Displays tab
@@ -84,6 +100,10 @@ final class SettingsModel: ObservableObject {
     }
     func setScale(index: Int, _ scale: Float) {
         commands.setScale(index: index, scale)
+        reload()
+    }
+    func setSource(index: Int, _ source: MonitorSource) {
+        commands.setMonitorSource(index: index, source)
         reload()
     }
     func recenter(index: Int) {

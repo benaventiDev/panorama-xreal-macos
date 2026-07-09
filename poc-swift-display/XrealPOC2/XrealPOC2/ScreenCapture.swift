@@ -84,10 +84,12 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
     // forces it.
     private var label = "?"
 
-    /// Begin capturing a content virtual display. Asynchronous: returns
-    /// once the stream has started (or throws if it can't). First call on
-    /// a fresh install triggers the macOS Screen Recording permission
-    /// prompt. `captureScale` multiplies the logical size (2 = native pixels).
+    /// Begin capturing a display: a content virtual display (`own` monitors) or,
+    /// as of POC 4J-3c, a REAL display (a `mirror`-source monitor). Asynchronous:
+    /// returns once the stream has started (or throws if it can't). First call on
+    /// a fresh install triggers the macOS Screen Recording permission prompt.
+    /// `captureScale` multiplies the logical size (2 = native pixels for own; 1
+    /// for a mirror source, which is already high-res).
     func start(contentDisplayID: CGDirectDisplayID, captureScale: Int = 2, label: String = "?") async throws {
         self.label = label
         let content = try await SCShareableContent.excludingDesktopWindows(

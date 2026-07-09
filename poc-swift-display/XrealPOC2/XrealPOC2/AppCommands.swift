@@ -76,9 +76,10 @@ final class AppCommands {
 
     // MARK: - Recenter
 
-    /// The universal action (⌘⌥R, menu "Recenter"): re-anchor the ENTIRE wall
-    /// as a rigid group in front of the current head pose — every monitor's
-    /// relative position and size is preserved.
+    /// The universal action (⌘⌥R, menu "Recenter"): re-anchor the ENTIRE wall as a
+    /// rigid group in front of the current head pose, with the SELECTED monitor's
+    /// centre landing dead-ahead as the reference point (POC 4J-3c). Every
+    /// monitor's relative position, depth, and size is preserved.
     func recenterWall() {
         renderer?.recenter()
     }
@@ -152,6 +153,12 @@ final class AppCommands {
         app?.setMonitorResolution(index: index, width: width, height: height)
     }
 
+    /// POC 4J-3c — set a monitor's capture SOURCE: `.own` (its extended-desktop
+    /// virtual) or `.mirror` (a real display's live content). Applied live.
+    func setMonitorSource(index: Int, _ source: MonitorSource) {
+        app?.setMonitorSource(index: index, source)
+    }
+
     /// Recenter a specific monitor (Settings per-row button): select then
     /// front-center it, reusing the select+R path.
     func recenterMonitor(index: Int) {
@@ -167,6 +174,13 @@ final class AppCommands {
     func deleteLayout(id: UUID) { app?.deleteLayout(id: id) }
 
     // MARK: - App
+
+    /// POC 4J-3c — manually re-assert the stereo render window to the front of the
+    /// compositor (recovers from a Mission Control / show-desktop gesture that left
+    /// the compositor's bare desktop showing in the glasses).
+    func fixDisplay() {
+        app?.reassertRenderWindow()
+    }
 
     func quit() {
         NSApp.terminate(nil)

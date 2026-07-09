@@ -25,9 +25,11 @@ struct SettingsView: View {
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
         .frame(width: 560, height: 520)
-        // Keep status + render FPS live while the window is open.
+        // Keep status + render FPS live while the window is open. Only the
+        // volatile status is refreshed on the timer — reassigning the monitor /
+        // source arrays here dismissed open pop-up pickers mid-selection.
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
-            model.reload()
+            model.reloadStatus()
         }
     }
 }
@@ -54,6 +56,26 @@ private struct DisplaysTab: View {
                         .disabled(!canToggle(m))
 
                     if m.enabled {
+                        // POC 4J-3c: a Menu of Buttons (not a Picker) — Button
+                        // actions fire reliably on click; the Picker's selection
+                        // binding never invoked its setter in the AR-hosted window
+                        // (wear-test 2026-07-09), so the source never changed.
+                        Menu {
+                            Button("Extended desktop (own)") {
+                                model.setSource(index: m.index, .own)
+                            }
+                            ForEach(model.mirrorSources) { opt in
+                                Button("Mirror: \(opt.name)") {
+                                    model.setSource(index: m.index, .mirror(opt.fingerprint))
+                                }
+                            }
+                        } label: {
+                            Text("Source: \(sourceLabel(m))")
+                        }
+                        .disabled(!model.attached)
+                        Text("Mirror shows another display's live content on this monitor.")
+                            .font(.caption).foregroundStyle(.secondary)
+
                         Picker("Resolution", selection: Binding(
                             get: { resIndex(m) },
                             set: { idx in
@@ -107,6 +129,15 @@ private struct DisplaysTab: View {
         model.curatedResolutions.firstIndex {
             $0.width == m.widthPoints && $0.height == m.heightPoints
         } ?? 0
+    }
+
+    /// Human-readable current source for the Menu label. A saved mirror whose
+    /// display isn't currently online shows as "own".
+    private func sourceLabel(_ m: AppDelegate.MonitorSettings) -> String {
+        guard let fp = m.mirrorFingerprint,
+              let opt = model.mirrorSources.first(where: { $0.fingerprint == fp })
+        else { return "Extended desktop (own)" }
+        return "Mirror: \(opt.name)"
     }
 }
 

@@ -17,8 +17,10 @@ final class VirtualMonitor {
     var worldPosition: SIMD3<Float>
     var scale: Float
     /// width / height of the captured display — the quad's aspect, so text
-    /// isn't distorted regardless of the monitor's resolution.
-    let aspect: Float
+    /// isn't distorted regardless of the monitor's resolution. POC 4J-3c: `var`
+    /// so a source change (own↔mirror) can retarget the quad to the mirrored
+    /// display's aspect.
+    var aspect: Float
     /// The SCK capture feeding this monitor's texture. nil until the stream is
     /// wired (or after teardown); the renderer falls back to the test image.
     var capture: ScreenCapture?
@@ -110,6 +112,14 @@ class Renderer: NSObject, MTKViewDelegate {
         "Menu-bar icon for the rest",
     ]
 
+    // POC 4J-3c — a brief AR toast (source-change confirmation / auto-revert
+    // notice), front-and-below-centre, fading after a short hold. Reuses the
+    // overlay machinery + TextTextureFactory. Set by showToast().
+    private var toastShownAt: CFTimeInterval = 0
+    private var toastText: String = ""
+    private let toastHold: Double = 2.2
+    private let toastFade: Double = 0.6
+
     /// Renders the identify numerals + tutorial caption to textures (cached).
     private var textFactory: TextTextureFactory!
 
@@ -138,6 +148,12 @@ class Renderer: NSObject, MTKViewDelegate {
     private let stabilityAngleThreshold: Float = 2.0 * (.pi / 180.0)
     private var calibrationStartTime: CFAbsoluteTime?
     private var pendingRecenter: Bool = false
+    // POC 4J-3c — a USER-initiated recenter must always resolve, even if the head
+    // never holds still enough for the strict stability gate (natural micro-motion
+    // in a worn HMD can keep it from ever capturing). If a pending recenter hasn't
+    // captured within this timeout, capture the current pose anyway.
+    private var recenterRequestedAt: CFTimeInterval = 0
+    private let recenterTimeout: Double = 2.5
 
     let verticalFOV: Float = 22.0 * (.pi / 180.0)
 
@@ -301,6 +317,19 @@ class Renderer: NSObject, MTKViewDelegate {
         for m in monitors { m.capture = nil }
     }
 
+    /// POC 4J-3c — drop one monitor's capture (source switch): it falls back to
+    /// the test image until the new stream's first frame arrives.
+    func detachCapture(fromMonitorIndex index: Int) {
+        monitors.first { $0.index == index }?.capture = nil
+    }
+
+    /// POC 4J-3c — update a monitor's quad aspect when its source changes and the
+    /// mirrored display's aspect differs from the monitor's own resolution.
+    func setMonitorAspect(index: Int, _ aspect: Float) {
+        guard aspect > 0, let m = monitors.first(where: { $0.index == index }) else { return }
+        m.aspect = aspect
+    }
+
     /// Select the monitor the resize / nudge / depth hotkeys target. Shows a
     /// highlight border. No-op (with a log) for an out-of-range index.
     func selectMonitor(_ index: Int) {
@@ -326,6 +355,14 @@ class Renderer: NSObject, MTKViewDelegate {
     func showTutorial() {
         tutorialShownAt = CACurrentMediaTime()
         print("Tutorial overlay shown")
+    }
+
+    /// POC 4J-3c — flash a short caption in AR (source change / auto-revert), then
+    /// let it fade. Purely visual.
+    func showToast(_ text: String) {
+        toastText = text
+        toastShownAt = CACurrentMediaTime()
+        print("Toast: \(text)")
     }
 
     /// POC 4J-3b — set the selected/other monitor's ABSOLUTE on-wall position
@@ -424,13 +461,18 @@ class Renderer: NSObject, MTKViewDelegate {
     }
 
     func recenter() {
-        // GLOBAL head recenter (unchanged from POC 4I): re-run the stability
-        // gate so the whole wall re-anchors to the current head pose. Not part
-        // of the saved arrangement.
+        // GLOBAL head recenter: re-anchor the whole wall to the current head pose.
+        // Prefers a still moment (strict gate) but ALWAYS resolves within
+        // recenterTimeout so it never silently does nothing. Not part of the saved
+        // arrangement.
         pendingRecenter = true
         stabilityBuffer.removeAll()
         calibrationStartTime = CFAbsoluteTimeGetCurrent()
-        print("Recenter requested — hold still…")
+        recenterRequestedAt = CACurrentMediaTime()
+        selectionShownAt = CACurrentMediaTime()   // flash the anchor monitor now
+        showToast("Recentering on Monitor \(selectedIndex) — hold still…")
+        poc4jLog("recenter", "requested — anchor = monitor \(selectedIndex), " +
+            "waiting for a still moment (timeout \(recenterTimeout)s)")
     }
 
     func adjustIPD(by delta: Float) {
@@ -539,20 +581,50 @@ class Renderer: NSObject, MTKViewDelegate {
                 }
 
                 let wantsCapture = (referenceQuaternion == nil) || pendingRecenter
-                if wantsCapture && stabilityBuffer.count == stabilityBufferCapacity {
-                    let spread = maxPairwiseAxisAngle(stabilityBuffer)
-                    if lastSampleFrame % (stabilitySampleStride * 20) < stabilitySampleStride {
-                        pocPrint(String(format: "[stability] spread=%.2f° (need <%.2f°)",
-                                        spread * 180.0 / .pi,
-                                        stabilityAngleThreshold * 180.0 / .pi))
+                if wantsCapture {
+                    var stillEnough = false
+                    if stabilityBuffer.count == stabilityBufferCapacity {
+                        let spread = maxPairwiseAxisAngle(stabilityBuffer)
+                        if lastSampleFrame % (stabilitySampleStride * 20) < stabilitySampleStride {
+                            pocPrint(String(format: "[stability] spread=%.2f° (need <%.2f°)",
+                                            spread * 180.0 / .pi,
+                                            stabilityAngleThreshold * 180.0 / .pi))
+                        }
+                        stillEnough = spread < stabilityAngleThreshold
                     }
-                    if spread < stabilityAngleThreshold {
+                    // POC 4J-3c: a user recenter also captures on timeout so it can't
+                    // silently do nothing when the head never fully settles.
+                    let recenterTimedOut = pendingRecenter
+                        && (CACurrentMediaTime() - recenterRequestedAt) > recenterTimeout
+                    if stillEnough || recenterTimedOut {
                         let isFirstCapture = (referenceQuaternion == nil)
                         referenceQuaternion = predicted
                         pendingRecenter = false
                         let elapsed = CFAbsoluteTimeGetCurrent() - (calibrationStartTime ?? 0)
-                        let label = isFirstCapture ? "Calibration complete" : "Recenter complete"
+                        let label = isFirstCapture ? "Calibration complete" : "Recentered"
                         print(String(format: "%@ after %.1f s — reference captured", label, elapsed))
+                        if !isFirstCapture {
+                            // POC 4J-3c: rigid-group shift so the SELECTED monitor's
+                            // centre lands dead-ahead of the (just re-anchored) gaze —
+                            // a predictable, visible reference point. Relative layout
+                            // + depth are preserved; the selection border flashes so
+                            // the anchor is obvious.
+                            if let sel = selectedMonitor {
+                                let dx = sel.worldPosition.x, dy = sel.worldPosition.y
+                                if dx != 0 || dy != 0 {
+                                    for m in monitors {
+                                        m.worldPosition.x -= dx
+                                        m.worldPosition.y -= dy
+                                    }
+                                    onArrangementChanged?()
+                                }
+                            }
+                            selectionShownAt = CACurrentMediaTime()
+                            showToast("Recentered")
+                            poc4jLog("recenter", String(format: "captured after %.1fs (%@) — " +
+                                "selected monitor %d centred", elapsed,
+                                recenterTimedOut ? "timeout" : "still", selectedIndex))
+                        }
                     }
                 }
             }
@@ -624,6 +696,8 @@ class Renderer: NSObject, MTKViewDelegate {
                                          fade: identifyFade, now: now)
         let tutorialAlpha = overlayAlpha(shownAt: tutorialShownAt, hold: tutorialHold,
                                          fade: tutorialFade, now: now)
+        let toastAlpha = overlayAlpha(shownAt: toastShownAt, hold: toastHold,
+                                      fade: toastFade, now: now)
 
         for eye in eyes {
             encoder.setViewport(eye.viewport)
@@ -689,6 +763,21 @@ class Renderer: NSObject, MTKViewDelegate {
                     drawQuad(encoder: encoder, mvp: vp * model, texture: t,
                              tint: SIMD4<Float>(1, 1, 1, tutorialAlpha))
                 }
+            }
+
+            // Toast (Task 4J-3c) — one caption line below centre, billboarded,
+            // fading after the hold.
+            if toastAlpha > 0, let t = textFactory.texture(for: toastText, fontSize: 96) {
+                let ratio = Float(t.width) / Float(t.height)
+                var lh: Float = 0.09
+                var lw = lh * ratio
+                let maxW: Float = 1.3
+                if lw > maxW { lw = maxW; lh = maxW / ratio }
+                let pos = SIMD3<Float>(0, -0.42, -1.4)
+                let model = translationMatrix(pos) * billboardRotation
+                    * scaleMatrix(lw, lh, 1)
+                drawQuad(encoder: encoder, mvp: vp * model, texture: t,
+                         tint: SIMD4<Float>(1, 1, 1, toastAlpha))
             }
         }
 
