@@ -43,6 +43,7 @@ enum HotkeyAction {
     case identify                      // ⌘⌥I  (keyCode 34) — identify monitors overlay
     case selectMonitor(Int)            // ⌘⌥1/2/3
     case nudge(dx: Int, dy: Int, coarse: Bool) // ⌘⌥arrows (+⇧ = coarse)
+    case rotate(dir: Int, coarse: Bool)        // ⌘⌥[ / ⌘⌥] (+⇧ = coarse) — fine roll
 }
 
 /// POC 4J-3a — while Move Mode is active the tap swallows PLAIN (unmodified)
@@ -316,6 +317,10 @@ final class EventTapController {
         case 124: action = .nudge(dx: 1, dy: 0, coarse: shift)  // →
         case 125: action = .nudge(dx: 0, dy: -1, coarse: shift) // ↓
         case 126: action = .nudge(dx: 0, dy: 1, coarse: shift)  // ↑
+        // Roll the selected monitor (POC 4J-3d); Shift = coarse (5°) step. Plain
+        // [ / ] stay the AR-focused debug IPD keys — these are the ⌘⌥ globals.
+        case 33: action = .rotate(dir: -1, coarse: shift)       // [ — roll left
+        case 30: action = .rotate(dir: 1, coarse: shift)        // ] — roll right
         // Everything else rejects Shift so ⌘⌥⇧<key> passes through.
         case 24 where !shift: action = .scaleUp         // =
         case 27 where !shift: action = .scaleDown       // -

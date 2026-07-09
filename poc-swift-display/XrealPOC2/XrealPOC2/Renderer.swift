@@ -21,15 +21,23 @@ final class VirtualMonitor {
     /// so a source change (own↔mirror) can retarget the quad to the mirrored
     /// display's aspect.
     var aspect: Float
+    /// POC 4J-3d — cosmetic AR ROLL, in DEGREES, about the panel's own view/Z
+    /// (face) axis. Composed AFTER the yaw billboard + face-pitch (see draw()) so
+    /// the tilt is always about the panel's face, whatever its position on the
+    /// wall, and applies in full-billboard mode too. The desktop inside stays
+    /// landscape — this only tilts the quad.
+    var rollDegrees: Float
     /// The SCK capture feeding this monitor's texture. nil until the stream is
     /// wired (or after teardown); the renderer falls back to the test image.
     var capture: ScreenCapture?
 
-    init(index: Int, worldPosition: SIMD3<Float>, scale: Float, aspect: Float) {
+    init(index: Int, worldPosition: SIMD3<Float>, scale: Float, aspect: Float,
+         rollDegrees: Float = 0) {
         self.index = index
         self.worldPosition = worldPosition
         self.scale = scale
         self.aspect = aspect
+        self.rollDegrees = rollDegrees
     }
 }
 
@@ -78,6 +86,10 @@ class Renderer: NSObject, MTKViewDelegate {
     private let minQuadZ: Float = -0.3            // closest allowed (negative = in front)
     private let minQuadScale: Float = 0.25
     private let maxQuadScale: Float = 10.0
+    /// POC 4J-3d — clamp for the cosmetic fine roll (Feature A). Beyond this a
+    /// tilt stops reading as an intentional adjustment; the 90° case is the
+    /// separate display-level portrait orientation (Feature B), not roll.
+    private let maxRollDegrees: Float = 45.0
     /// Selection-highlight border thickness, in world metres, added around the
     /// selected monitor. Constant thickness regardless of monitor size.
     private let borderMargin: Float = 0.012
@@ -278,9 +290,10 @@ class Renderer: NSObject, MTKViewDelegate {
     /// Replace the scene's monitors from the (loaded or default) arrangement.
     /// Captures are wired separately via `attachCapture` once the SCK streams
     /// start. Clamps the selection into range.
-    func setMonitors(_ specs: [(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float)]) {
+    func setMonitors(_ specs: [(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float, roll: Float)]) {
         monitors = specs.map {
-            VirtualMonitor(index: $0.index, worldPosition: $0.position, scale: $0.scale, aspect: $0.aspect)
+            VirtualMonitor(index: $0.index, worldPosition: $0.position, scale: $0.scale,
+                           aspect: $0.aspect, rollDegrees: $0.roll)
         }
         if !monitors.contains(where: { $0.index == selectedIndex }) {
             selectedIndex = monitors.first?.index ?? 1
@@ -295,10 +308,11 @@ class Renderer: NSObject, MTKViewDelegate {
     /// POC 4J-3a — add a single monitor quad WITHOUT disturbing the existing
     /// ones (their live positions + capture textures survive). Used by the
     /// menu-bar "Add Monitor" path. Its SCK capture is wired separately.
-    func addMonitor(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float) {
+    func addMonitor(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float,
+                    rollDegrees: Float = 0) {
         guard !monitors.contains(where: { $0.index == index }) else { return }
         monitors.append(VirtualMonitor(index: index, worldPosition: position,
-                                       scale: scale, aspect: aspect))
+                                       scale: scale, aspect: aspect, rollDegrees: rollDegrees))
         monitors.sort { $0.index < $1.index }
         print("Added monitor #\(index) (now \(monitors.count) in scene)")
     }
@@ -384,6 +398,24 @@ class Renderer: NSObject, MTKViewDelegate {
         onArrangementChanged?()
     }
 
+    /// POC 4J-3d (Feature A) — roll the SELECTED monitor by `delta` degrees
+    /// (hotkeys ⌘⌥[ / ⌘⌥], ⇧ = coarse). Clamped to ±maxRollDegrees; persists.
+    func rotateSelected(byDegrees delta: Float) {
+        guard let m = selectedMonitor else { return }
+        m.rollDegrees = max(-maxRollDegrees, min(maxRollDegrees, m.rollDegrees + delta))
+        print(String(format: "Monitor %d roll: %+.0f°", m.index, m.rollDegrees))
+        onArrangementChanged?()
+    }
+
+    /// POC 4J-3d (Feature A) — set a monitor's ABSOLUTE roll in degrees (Settings
+    /// stepper; reset-to-0 passes 0). Clamped; persists.
+    func setMonitorRoll(index: Int, degrees: Float) {
+        guard let m = monitors.first(where: { $0.index == index }) else { return }
+        m.rollDegrees = max(-maxRollDegrees, min(maxRollDegrees, degrees))
+        print(String(format: "Monitor %d roll set: %+.0f°", index, m.rollDegrees))
+        onArrangementChanged?()
+    }
+
     /// Linear flash-and-fade weight for a timed overlay: 1 during `hold`, ramping
     /// to 0 across `fade`, then 0. Returns 0 if never shown.
     private func overlayAlpha(shownAt: CFTimeInterval, hold: Double, fade: Double,
@@ -456,8 +488,8 @@ class Renderer: NSObject, MTKViewDelegate {
     }
 
     /// Current world placement of every monitor, for serialization.
-    func arrangementSnapshot() -> [(index: Int, position: SIMD3<Float>, scale: Float)] {
-        monitors.map { ($0.index, $0.worldPosition, $0.scale) }
+    func arrangementSnapshot() -> [(index: Int, position: SIMD3<Float>, scale: Float, roll: Float)] {
+        monitors.map { ($0.index, $0.worldPosition, $0.scale, $0.rollDegrees) }
     }
 
     func recenter() {
@@ -524,6 +556,19 @@ class Renderer: NSObject, MTKViewDelegate {
             SIMD4(0, c, s, 0),
             SIMD4(0, -s, c, 0),
             SIMD4(0, 0, 0, 1)
+        ))
+    }
+
+    /// Rotation about the Z (view/face) axis by `angle` radians — the panel's own
+    /// roll. Composed after the billboard + face-pitch so it tilts the quad in its
+    /// own plane regardless of where the monitor hangs (POC 4J-3d Feature A).
+    private func rotationZMatrix(_ angle: Float) -> float4x4 {
+        let c = cos(angle), s = sin(angle)
+        return float4x4(columns: (
+            SIMD4( c, s, 0, 0),
+            SIMD4(-s, c, 0, 0),
+            SIMD4( 0, 0, 1, 0),
+            SIMD4( 0, 0, 0, 1)
         ))
     }
 
@@ -757,8 +802,14 @@ class Renderer: NSObject, MTKViewDelegate {
                 // the eye vertically by its height (level = flat, higher/lower tilt
                 // toward you). Full-billboard already faces the eye on all axes.
                 let pitch = billboardMode == .yawOnly ? facePitch(for: m.worldPosition) : 0
+                // POC 4J-3d (Feature A): compose the cosmetic roll LAST — after the
+                // billboard facing + face-pitch — so it tilts about the panel's own
+                // face axis wherever it hangs, in both billboard modes. Applied
+                // before the (non-uniform) scale so the panel is sized correctly
+                // then tilted, not sheared.
+                let roll = m.rollDegrees * (.pi / 180.0)
                 let base = translationMatrix(m.worldPosition) * billboardRotation
-                    * rotationXMatrix(pitch)
+                    * rotationXMatrix(pitch) * rotationZMatrix(roll)
 
                 if m.index == selectedIndex && selectionAlpha > 0 {
                     // Highlight frame: a slightly larger quad behind the content,

@@ -107,6 +107,33 @@ private struct DisplaysTab: View {
                             in: -2...2, step: 0.05) {
                             Text(String(format: "Position Y: %+.2f m", m.y))
                         }
+
+                        // POC 4J-3d (Feature A) — cosmetic fine roll (AR tilt about
+                        // the panel's own face). ⌘⌥[ / ⌘⌥] are the hotkey equivalents.
+                        Stepper(value: Binding(
+                            get: { Double(m.rollDegrees) },
+                            set: { model.setRoll(index: m.index, Float($0)) }),
+                            in: -45...45, step: 1) {
+                            Text(String(format: "Roll: %+.0f°", m.rollDegrees))
+                        }
+
+                        // POC 4J-3d (Feature B) — 90° portrait orientation. Own
+                        // monitors only; a mirror monitor's shape follows the real
+                        // display it mirrors.
+                        HStack {
+                            Button("Reset Roll") { model.resetRoll(index: m.index) }
+                                .disabled(m.rollDegrees == 0)
+                            Spacer()
+                            Button(m.portrait ? "Rotate to Landscape" : "Rotate 90° (Portrait)") {
+                                model.setOrientation(index: m.index, portrait: !m.portrait)
+                            }
+                            .disabled(!model.attached || !m.isOwn)
+                        }
+                        if !m.isOwn {
+                            Text("Rotate is unavailable while mirroring — the shape follows the real display.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+
                         HStack {
                             Button("Recenter") { model.recenter(index: m.index) }
                             Button("Identify") { model.identify() }
@@ -210,6 +237,7 @@ private struct TrackingTab: View {
         ("⌘⌥1/2/3", "Select monitor"),
         ("⌘⌥ arrows", "Nudge selected monitor (⇧ = coarse)"),
         ("⌘⌥ = / −", "Resize selected monitor"),
+        ("⌘⌥ [ / ]", "Roll selected monitor (⇧ = coarse)"),
     ]
 
     var body: some View {

@@ -106,6 +106,18 @@ final class SettingsModel: ObservableObject {
         commands.setMonitorSource(index: index, source)
         reload()
     }
+    func setRoll(index: Int, _ degrees: Float) {
+        commands.setMonitorRoll(index: index, degrees: degrees)
+        reload()
+    }
+    func resetRoll(index: Int) {
+        commands.resetMonitorRoll(index: index)
+        reload()
+    }
+    func setOrientation(index: Int, portrait: Bool) {
+        commands.setMonitorOrientation(index: index, portrait: portrait)
+        reload()
+    }
     func recenter(index: Int) {
         commands.recenterMonitor(index: index)
         reload()

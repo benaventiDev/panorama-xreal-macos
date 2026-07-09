@@ -707,14 +707,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// nudges/resizes/toggles persist (debounced).
     private func configureRendererMonitors() {
         guard let renderer = currentGameViewController?.renderer else { return }
-        let specs: [(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float)] =
+        let specs: [(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float, roll: Float)] =
             contentMonitors.map { m in
                 let index = m.index
                 let cfg = arrangement.monitors.first { $0.index == index }
                 return (index: index,
                         aspect: monitorAspect(index: index, source: m.source),
                         position: SIMD3<Float>(cfg?.x ?? 0, cfg?.y ?? 0, cfg?.z ?? wallDepth),
-                        scale: cfg?.scale ?? 1.0)
+                        scale: cfg?.scale ?? 1.0,
+                        roll: cfg?.rollDegrees ?? 0)
             }
         renderer.setMonitors(specs)
         renderer.billboardMode = arrangement.billboardYawOnly ? .yawOnly : .full
@@ -754,7 +755,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 macOSOriginY: m.isOwn ? base?.macOSOriginY : nil,
                 // 4J-3c: carry the live source through so a world-side save can't
                 // erase the mirror choice.
-                mirrorVendor: mv, mirrorModel: mm, mirrorSerial: ms))
+                mirrorVendor: mv, mirrorModel: mm, mirrorSerial: ms,
+                // 4J-3d: roll is a live renderer value (snapshot); portrait is a
+                // display-level flag owned by the arrangement — carry it through.
+                rollDegrees: snap?.roll ?? base?.rollDegrees ?? 0,
+                portrait: base?.portrait))
         }
         return Arrangement(version: Arrangement.currentVersion,
             monitorCount: monitors.count, billboardYawOnly: renderer.isBillboardYawOnly,
@@ -1390,9 +1395,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // virtual and no gate, so they're skipped here.
         if let m = contentMonitors.first(where: { $0.isOwn && $0.virtualDisplay == nil }) {
             let index = m.index
-            let cfg = arrangement.monitors.first { $0.index == index }
-            let wPts = cfg?.widthPoints ?? defaultMonitorWidthPoints
-            let hPts = cfg?.heightPoints ?? defaultMonitorHeightPoints
+            // 4J-3d: physical dims are the saved resolution, swapped when portrait.
+            let (wPts, hPts) = physicalPoints(forIndex: index)
             // Physical size ~ a 27" panel scaled to the monitor's aspect, so
             // the reported DPI lands in the HiDPI band (2× backing).
             let mmH = 335.0
@@ -1964,6 +1968,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case .selectMonitor(let n): commands.selectMonitor(n)
         case .nudge(let dx, let dy, let coarse):
             commands.nudge(dx: dx, dy: dy, coarse: coarse)
+        case .rotate(let dir, let coarse):
+            commands.rotateMonitor(dir, coarse: coarse)
         }
     }
 
@@ -2044,8 +2050,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // An OWN monitor needs a virtual display; a MIRROR monitor captures a
         // real display and creates none.
         if source == .own {
-            let wPts = cfg?.widthPoints ?? defaultMonitorWidthPoints
-            let hPts = cfg?.heightPoints ?? defaultMonitorHeightPoints
+            let (wPts, hPts) = physicalPoints(forIndex: index)   // swapped when portrait (4J-3d)
             let mmH = 335.0
             let mmW = mmH * Double(wPts) / Double(hPts)
             guard let vd = makeVirtualDisplay(
@@ -2070,7 +2075,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         activeRenderer?.addMonitor(
             index: index, aspect: monitorAspect(index: index, source: source),
             position: SIMD3<Float>(cfg?.x ?? 0, cfg?.y ?? 0, cfg?.z ?? wallDepth),
-            scale: cfg?.scale ?? 1.0)
+            scale: cfg?.scale ?? 1.0, rollDegrees: cfg?.rollDegrees ?? 0)
         startContentCaptures()   // self-limiting: starts only the new stream
 
         // Re-park only matters for an OWN monitor (mirror monitors own no desktop
@@ -2149,13 +2154,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return source
     }
 
-    /// The quad aspect for monitor `index`: its own configured resolution for an
-    /// own monitor, or the mirrored real display's LIVE aspect so mirrored content
-    /// isn't stretched. Falls back to the own aspect if the source isn't online.
-    private func monitorAspect(index: Int, source: MonitorSource) -> Float {
+    /// POC 4J-3d (Feature B) — the PHYSICAL logical point size a monitor's virtual
+    /// display is created at: the saved landscape resolution, with width/height
+    /// SWAPPED when the monitor is in portrait orientation. `widthPoints`/
+    /// `heightPoints` in the config always store the landscape preset; portrait is
+    /// applied here so orientation stays orthogonal to the resolution choice.
+    private func physicalPoints(forIndex index: Int) -> (w: Int, h: Int) {
         let cfg = arrangement.monitors.first { $0.index == index }
-        let ownAspect = Float(cfg?.widthPoints ?? defaultMonitorWidthPoints)
-                      / Float(cfg?.heightPoints ?? defaultMonitorHeightPoints)
+        let w = cfg?.widthPoints ?? defaultMonitorWidthPoints
+        let h = cfg?.heightPoints ?? defaultMonitorHeightPoints
+        return (cfg?.portrait ?? false) ? (h, w) : (w, h)
+    }
+
+    /// The quad aspect for monitor `index`: its own configured resolution (swapped
+    /// when portrait, 4J-3d) for an own monitor, or the mirrored real display's
+    /// LIVE aspect so mirrored content isn't stretched. Falls back to the own
+    /// aspect if the source isn't online.
+    private func monitorAspect(index: Int, source: MonitorSource) -> Float {
+        let phys = physicalPoints(forIndex: index)
+        let ownAspect = phys.h > 0 ? Float(phys.w) / Float(phys.h) : 1
         if case .mirror(let fp) = source, let id = resolveFingerprint(fp) {
             let w = CGDisplayPixelsWide(id), h = CGDisplayPixelsHigh(id)
             if h > 0 { return Float(w) / Float(h) }
@@ -2326,6 +2343,101 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 self.revertMonitorToOwn(index: index, reason: "mirror source offline (confirmed)")
             }
+        }
+    }
+
+    // MARK: - POC 4J-3d orientation (Feature B) — 90° portrait
+
+    /// Set an OWN monitor's display-level orientation (landscape ⇔ portrait) at
+    /// runtime. RECREATES its virtual display with swapped logical dimensions
+    /// (same identity/serial so macOS arrangement memory keys correctly), reusing
+    /// the mirror→own rebuild machinery: stop the stream, release the virtual,
+    /// re-park (which recreates the swapped-dims virtual + recaptures + re-frames
+    /// the macOS desktop). Mirror monitors are rejected — their shape follows the
+    /// real display they mirror.
+    func setMonitorOrientation(index: Int, portrait: Bool) {
+        poc4jLog("config", "setMonitorOrientation #\(index) portrait=\(portrait) " +
+            "mirrorConfigured=\(mirrorConfigured)")
+        guard mirrorConfigured, compositorDisplay != nil else {
+            poc4jLog("config", "set orientation ignored — mirror path not live")
+            return
+        }
+        guard let m = contentMonitors.first(where: { $0.index == index }) else {
+            poc4jLog("config", "set orientation ignored — no content monitor #\(index)")
+            return
+        }
+        guard m.isOwn else {
+            poc4jLog("config", "set orientation ignored — monitor #\(index) is a mirror source " +
+                "(shape follows the real display)")
+            activeRenderer?.showToast("Monitor \(index): rotate unavailable while mirroring")
+            return
+        }
+        let current = arrangement.monitors.first { $0.index == index }?.portrait ?? false
+        guard current != portrait else {
+            poc4jLog("config", "set orientation #\(index) no-op — already \(portrait ? "portrait" : "landscape")")
+            return
+        }
+
+        // Persist the flag FIRST so the recreate (attach step 4) reads the new
+        // orientation from `arrangement` and builds the swapped-dims virtual.
+        setPortraitFlag(index: index, portrait: portrait)
+
+        // Recreate through the normal attach machinery (same path own↔mirror uses).
+        m.capture?.stop()
+        m.capture = nil
+        activeRenderer?.detachCapture(fromMonitorIndex: index)
+        autoreleasepool { m.virtualDisplay = nil }
+        activeRenderer?.setMonitorAspect(index: index, monitorAspect(index: index, source: .own))
+        virtualsParked = false
+        parkAttempts = 0
+        advanceTopologyGate(by: 0.6)
+        poc4jLog("config", "monitor #\(index) orientation → \(portrait ? "portrait" : "landscape") — recreating virtual")
+        activeRenderer?.showToast("Monitor \(index): \(portrait ? "portrait" : "landscape")")
+        scheduleArrangementSave()
+        refreshMenuState()
+    }
+
+    /// Set a monitor's persisted portrait flag and DROP its saved macOS desktop
+    /// origin (it was for the old shape — 4J-2b rule: park the swapped-dims display
+    /// fresh, then save where it lands).
+    private func setPortraitFlag(index: Int, portrait: Bool) {
+        ensureArrangementCovers(count: index)
+        var monitors = arrangement.monitors
+        guard let i = monitors.firstIndex(where: { $0.index == index }) else { return }
+        monitors[i].portrait = portrait
+        monitors[i].macOSOriginX = nil
+        monitors[i].macOSOriginY = nil
+        arrangement = Arrangement(version: Arrangement.currentVersion,
+            monitorCount: arrangement.monitorCount, billboardYawOnly: arrangement.billboardYawOnly,
+            monitors: monitors, compositorOriginX: arrangement.compositorOriginX,
+            compositorOriginY: arrangement.compositorOriginY)
+        arrangementStore.save(arrangement)
+    }
+
+    /// The live orientation (from a monitor's virtual display's pixel dims) of
+    /// monitor `index`, or false (landscape) for a mirror / absent monitor.
+    func monitorIsPortrait(index: Int) -> Bool {
+        guard let vd = contentMonitors.first(where: { $0.index == index })?.virtualDisplay
+        else { return arrangement?.monitors.first { $0.index == index }?.portrait ?? false }
+        return CGDisplayPixelsHigh(vd.displayID) > CGDisplayPixelsWide(vd.displayID)
+    }
+
+    /// POC 4J-3d — release any OWN monitor's virtual whose live orientation no
+    /// longer matches the (already-seeded) `arrangement`, so the next re-park
+    /// recreates it at the swapped dims. Used by applyLayout, which re-parks after.
+    private func reconcileOrientationsToArrangement() {
+        for m in contentMonitors where m.isOwn {
+            guard let vd = m.virtualDisplay else { continue }
+            let isPortraitNow = CGDisplayPixelsHigh(vd.displayID) > CGDisplayPixelsWide(vd.displayID)
+            let wantPortrait = arrangement.monitors.first { $0.index == m.index }?.portrait ?? false
+            guard isPortraitNow != wantPortrait else { continue }
+            poc4jLog("config", "layout: monitor #\(m.index) orientation change " +
+                "(\(isPortraitNow ? "portrait" : "landscape")→\(wantPortrait ? "portrait" : "landscape")) — recreating virtual")
+            m.capture?.stop()
+            m.capture = nil
+            activeRenderer?.detachCapture(fromMonitorIndex: m.index)
+            autoreleasepool { m.virtualDisplay = nil }
+            activeRenderer?.setMonitorAspect(index: m.index, monitorAspect(index: m.index, source: .own))
         }
     }
 
@@ -2610,6 +2722,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             for m in target.monitors where m.index <= count {
                 r.setMonitorPosition(index: m.index, x: m.x, y: m.y)
                 r.setMonitorScale(index: m.index, m.scale)
+                r.setMonitorRoll(index: m.index, degrees: m.rollDegrees ?? 0)   // 4J-3d
             }
             r.billboardMode = target.billboardYawOnly ? .yawOnly : .full
         }
@@ -2619,6 +2732,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // matches the slot. Same path add/remove already uses.
         arrangement = normalizedArrangement(target, count: count)
         arrangementStore.save(arrangement)
+        // 4J-3d: release any own monitor whose orientation differs from the slot
+        // so the re-park below rebuilds its virtual at the swapped dims.
+        reconcileOrientationsToArrangement()
         virtualsParked = false
         parkAttempts = 0
         advanceTopologyGate(by: 0.6)
@@ -2655,6 +2771,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // POC 4J-3c: nil = own (extended desktop); a fingerprint = mirroring that
         // real display. Drives the per-monitor Source picker.
         var mirrorFingerprint: DisplayFingerprint?
+        // POC 4J-3d: cosmetic AR roll (degrees) + display orientation. `isOwn`
+        // gates the rotate-90° control (a mirror monitor's shape follows the real
+        // display, so orientation isn't ours to set).
+        var rollDegrees: Float
+        var portrait: Bool
+        var isOwn: Bool
     }
 
     struct SettingsSnapshot {
@@ -2697,7 +2819,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 x: live?.worldPosition.x ?? cfg?.x ?? 0,
                 y: live?.worldPosition.y ?? cfg?.y ?? 0,
                 scale: live?.scale ?? cfg?.scale ?? 1.0,
-                mirrorFingerprint: fp))
+                mirrorFingerprint: fp,
+                rollDegrees: live?.rollDegrees ?? cfg?.rollDegrees ?? 0,
+                portrait: attached ? monitorIsPortrait(index: n) : (cfg?.portrait ?? false),
+                isOwn: fp == nil))
         }
         let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
         let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "?"

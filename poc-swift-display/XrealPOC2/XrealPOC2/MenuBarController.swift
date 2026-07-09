@@ -118,6 +118,23 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                     sub.addItem(item)
                 }
 
+                // POC 4J-3d (Feature B) — 90° portrait toggle. Own monitors only;
+                // disabled (with a tooltip) for a mirror monitor, whose shape
+                // follows the real display it mirrors.
+                sub.addItem(.separator())
+                let isOwn = (current == .own)
+                let isPortrait = app?.monitorIsPortrait(index: n) ?? false
+                let rotate = NSMenuItem(
+                    title: isPortrait ? "Rotate to Landscape" : "Rotate 90° (Portrait)",
+                    action: #selector(rotateMonitorItem(_:)), keyEquivalent: "")
+                rotate.target = self
+                rotate.representedObject = n
+                rotate.isEnabled = state.attached && isOwn
+                if !isOwn {
+                    rotate.toolTip = "Unavailable while mirroring — the shape follows the real display."
+                }
+                sub.addItem(rotate)
+
                 if n == state.monitorCount && state.monitorCount > 1 {
                     sub.addItem(.separator())
                     let remove = NSMenuItem(title: "Remove Monitor",
@@ -225,6 +242,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func setSourceItem(_ sender: NSMenuItem) {
         guard let choice = sender.representedObject as? SourceMenuChoice else { return }
         commands.setMonitorSource(index: choice.index, choice.source)
+    }
+
+    @objc private func rotateMonitorItem(_ sender: NSMenuItem) {
+        guard let index = sender.representedObject as? Int else { return }
+        let portrait = app?.monitorIsPortrait(index: index) ?? false
+        commands.setMonitorOrientation(index: index, portrait: !portrait)
     }
 
     @objc private func recenter() { commands.recenterWall() }

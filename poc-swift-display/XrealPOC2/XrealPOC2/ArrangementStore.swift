@@ -53,6 +53,19 @@ struct MonitorConfig: Codable {
     var mirrorVendor: UInt32? = nil
     var mirrorModel: UInt32? = nil
     var mirrorSerial: UInt32? = nil
+    // POC 4J-3d (Feature A): per-monitor AR ROLL — a cosmetic tilt about the
+    // panel's own view/Z (face) axis, in DEGREES for a human-readable file. nil
+    // (an older file, or never rolled) → 0 (no tilt). Composed AFTER the yaw
+    // billboard + face-pitch so it's always about the panel's own face, wherever
+    // it hangs on the wall.
+    var rollDegrees: Float? = nil
+    // POC 4J-3d (Feature B): display-level ORIENTATION. true → this monitor's
+    // virtual display is (re)created in PORTRAIT (its logical width/height swapped,
+    // e.g. 5120×1440 → 1440×5120). nil/false → landscape. `widthPoints`/
+    // `heightPoints` always stay the LANDSCAPE logical size (the resolution
+    // preset); this flag swaps them at creation and for the AR quad aspect, so
+    // orientation is orthogonal to the chosen resolution.
+    var portrait: Bool? = nil
 }
 
 /// The whole saved layout. `version` guards future format changes;
@@ -71,9 +84,10 @@ struct Arrangement: Codable {
 
     // v1: world-side layout only. v2 (4J-2b): adds the macOS desktop origins so
     // the System Settings → Displays arrangement is remembered too. v3 (4J-3c):
-    // adds the per-monitor mirror source fingerprint. Decoding is tolerant — an
-    // older file simply has the newer fields absent (→ nil → park / own).
-    static let currentVersion = 3
+    // adds the per-monitor mirror source fingerprint. v4 (4J-3d): adds per-monitor
+    // roll (degrees) + portrait orientation. Decoding is tolerant — an older file
+    // simply has the newer fields absent (→ nil → park / own / no-tilt / landscape).
+    static let currentVersion = 4
 }
 
 final class ArrangementStore {
