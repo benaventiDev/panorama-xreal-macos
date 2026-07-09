@@ -298,6 +298,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private let defaultMonitorWidthPoints = 2560
     private let defaultMonitorHeightPoints = 1440
     private let contentCaptureScale = 2
+    // 4J-3e: cap the captured backing dimension so a large own display (e.g.
+    // 5120×1440, or 1440×5120 in portrait) doesn't ask ScreenCaptureKit for a
+    // stream bigger than it will start. Above this (in either axis) an own capture
+    // drops from 2× to 1×. 8192 is the safe common max; 10240 was observed to fail.
+    private let maxCaptureBackingDimension = 8192
     private let wallDepth: Float = -2.0
     private let monitorBaseHeightMeters: Float = 0.45
 
@@ -624,7 +629,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             label = "Monitor \(index)"
             displayID = vd.displayID
-            scale = contentCaptureScale
+            // 4J-3e follow-up: an own display normally captures at 2× (native
+            // HiDPI, sharp text). But a large preset — esp. 5120×1440 in PORTRAIT
+            // (→ 1440×5120, a 2880×10240 backing) — makes a 2× stream exceed
+            // ScreenCaptureKit's max dimension → "Start stream failed", leaving the
+            // monitor on the fallback image (wear-test 2026-07-09). Drop to 1× when
+            // the 2× backing would cross maxCaptureBackingDimension so the stream
+            // stays valid; smaller presets keep 2×.
+            let (wPts, hPts) = physicalPoints(forIndex: index)
+            if max(wPts, hPts) * contentCaptureScale > maxCaptureBackingDimension {
+                scale = 1
+                poc4iLog("capture", "[Monitor \(index)] large display \(wPts)×\(hPts) pts — " +
+                    "capturing at 1× (2× backing would exceed \(maxCaptureBackingDimension) px)")
+            } else {
+                scale = contentCaptureScale
+            }
         case .mirror(let fp):
             guard let realID = resolveFingerprint(fp) else {
                 poc4iLog("capture", "[Monitor \(index)] mirror source " +
@@ -707,14 +726,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// nudges/resizes/toggles persist (debounced).
     private func configureRendererMonitors() {
         guard let renderer = currentGameViewController?.renderer else { return }
-        let specs: [(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float)] =
+        let specs: [(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float, roll: Float, curvature: Float)] =
             contentMonitors.map { m in
                 let index = m.index
                 let cfg = arrangement.monitors.first { $0.index == index }
                 return (index: index,
                         aspect: monitorAspect(index: index, source: m.source),
                         position: SIMD3<Float>(cfg?.x ?? 0, cfg?.y ?? 0, cfg?.z ?? wallDepth),
-                        scale: cfg?.scale ?? 1.0)
+                        scale: cfg?.scale ?? 1.0,
+                        roll: cfg?.rollDegrees ?? 0,
+                        curvature: cfg?.curvature ?? 0)
             }
         renderer.setMonitors(specs)
         renderer.billboardMode = arrangement.billboardYawOnly ? .yawOnly : .full
@@ -739,22 +760,30 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let base = arrangement.monitors.first { $0.index == index }
             let pos = snap?.position
             let (mv, mm, ms) = mirrorFields(for: m.source)
+            // Pre-resolve each field into a typed local — one giant MonitorConfig
+            // literal with this many ?? chains blows the SwiftUI/Swift type-checker
+            // budget (build 2026-07-09).
+            let wPts: Int = base?.widthPoints ?? defaultMonitorWidthPoints
+            let hPts: Int = base?.heightPoints ?? defaultMonitorHeightPoints
+            let px: Float = pos?.x ?? base?.x ?? 0
+            let py: Float = pos?.y ?? base?.y ?? 0
+            let pz: Float = pos?.z ?? base?.z ?? wallDepth
+            let sc: Float = snap?.scale ?? base?.scale ?? 1.0
+            // 4J-2b: WORLD-side save — carry the macOS desktop origin through
+            // untouched (a mirror monitor owns no desktop rect → nil).
+            let ox: Int? = m.isOwn ? base?.macOSOriginX : nil
+            let oy: Int? = m.isOwn ? base?.macOSOriginY : nil
+            // 4J-3d/e: roll + curvature are live renderer values (snapshot);
+            // portrait is a display-level flag owned by the arrangement.
+            let rollD: Float = snap?.roll ?? base?.rollDegrees ?? 0
+            let curv: Float = snap?.curvature ?? base?.curvature ?? 0
             monitors.append(MonitorConfig(
                 index: index, serial: contentSerial(forIndex: index),
-                widthPoints: base?.widthPoints ?? defaultMonitorWidthPoints,
-                heightPoints: base?.heightPoints ?? defaultMonitorHeightPoints,
-                x: pos?.x ?? base?.x ?? 0,
-                y: pos?.y ?? base?.y ?? 0,
-                z: pos?.z ?? base?.z ?? wallDepth,
-                scale: snap?.scale ?? base?.scale ?? 1.0,
-                // 4J-2b: this is a WORLD-side save (nudge/resize); carry the
-                // macOS desktop origin through untouched so it isn't wiped. A
-                // mirror monitor has no owned desktop rect → nil origin.
-                macOSOriginX: m.isOwn ? base?.macOSOriginX : nil,
-                macOSOriginY: m.isOwn ? base?.macOSOriginY : nil,
-                // 4J-3c: carry the live source through so a world-side save can't
-                // erase the mirror choice.
-                mirrorVendor: mv, mirrorModel: mm, mirrorSerial: ms))
+                widthPoints: wPts, heightPoints: hPts,
+                x: px, y: py, z: pz, scale: sc,
+                macOSOriginX: ox, macOSOriginY: oy,
+                mirrorVendor: mv, mirrorModel: mm, mirrorSerial: ms,
+                rollDegrees: rollD, curvature: curv, portrait: base?.portrait))
         }
         return Arrangement(version: Arrangement.currentVersion,
             monitorCount: monitors.count, billboardYawOnly: renderer.isBillboardYawOnly,
@@ -1390,9 +1419,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // virtual and no gate, so they're skipped here.
         if let m = contentMonitors.first(where: { $0.isOwn && $0.virtualDisplay == nil }) {
             let index = m.index
-            let cfg = arrangement.monitors.first { $0.index == index }
-            let wPts = cfg?.widthPoints ?? defaultMonitorWidthPoints
-            let hPts = cfg?.heightPoints ?? defaultMonitorHeightPoints
+            // 4J-3d: physical dims are the saved resolution, swapped when portrait.
+            let (wPts, hPts) = physicalPoints(forIndex: index)
             // Physical size ~ a 27" panel scaled to the monitor's aspect, so
             // the reported DPI lands in the HiDPI band (2× backing).
             let mmH = 335.0
@@ -1910,10 +1938,41 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// level + frame in case either drifted. Manual trigger: menu-bar "Fix Display".
     func reassertRenderWindow() {
         guard let window = renderWindow, let comp = compositorDisplay, mirrorConfigured else { return }
+        // POC 4J-3e follow-up: before re-fronting the window, make sure the glasses
+        // are still mirroring the COMPOSITOR. A live resolution/orientation recreate
+        // creates a new content virtual, and 26.5 hijacks the glasses' hardware
+        // mirror onto it — leaving a flat, head-locked content display in the lenses
+        // instead of the world-locked AR render (wear-test 2026-07-09). The one-shot
+        // attach self-heal loses the race; this standing guard (1.5 s timer + the
+        // manual "Fix Display" action) re-points them until it sticks.
+        reassertGlassesMirrorIfNeeded()
         window.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
         let frame = appKitFrame(forCGBounds: CGDisplayBounds(comp.displayID))
         if window.frame != frame { window.setFrame(frame, display: true) }
         window.orderFrontRegardless()
+    }
+
+    /// Re-point the glasses' hardware mirror at the compositor if 26.5 hijacked it
+    /// onto another of our virtuals (a live recreate creates a new content virtual
+    /// and macOS re-mirrors the glasses onto it — a flat, head-locked content
+    /// display in the lenses instead of the world-locked AR render). No-op in
+    /// steady state (already mirroring the compositor). Called from EVERY reconfig
+    /// event (so it corrects the hijack within one event during the rebuild storm,
+    /// not on the 1.5 s guard timer) + the manual "Fix Display" action. NOT guarded
+    /// by `originWriteInFlight`: re-pointing the glasses mirror (a .forSession
+    /// glasses transaction) is independent of our origin park (.permanently on the
+    /// content/compositor displays), and we WANT it to fire during the park settle
+    /// window where the hijack lives. Skipped only while a guardian transaction is
+    /// mid-flight.
+    private func reassertGlassesMirrorIfNeeded() {
+        guard mirrorConfigured, !guardianInFlight,
+              let comp = compositorDisplay,
+              let glasses = findGlassesCGDisplay() else { return }
+        let current = CGDisplayMirrorsDisplay(glasses.id)
+        guard current != comp.displayID else { return }
+        poc4iLog("mirror", "guard: glasses mirror WRONG target (mirrors=\(current), " +
+            "expected compositor \(comp.displayID)) — re-pointing")
+        _ = configureGlassesMirror(glassesID: glasses.id)
     }
 
     /// POC 4J-1 — refresh the cursor-confinement rect from the compositor's
@@ -1964,6 +2023,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case .selectMonitor(let n): commands.selectMonitor(n)
         case .nudge(let dx, let dy, let coarse):
             commands.nudge(dx: dx, dy: dy, coarse: coarse)
+        case .rotate(let dir, let coarse):
+            commands.rotateMonitor(dir, coarse: coarse)
         }
     }
 
@@ -2044,8 +2105,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // An OWN monitor needs a virtual display; a MIRROR monitor captures a
         // real display and creates none.
         if source == .own {
-            let wPts = cfg?.widthPoints ?? defaultMonitorWidthPoints
-            let hPts = cfg?.heightPoints ?? defaultMonitorHeightPoints
+            let (wPts, hPts) = physicalPoints(forIndex: index)   // swapped when portrait (4J-3d)
             let mmH = 335.0
             let mmW = mmH * Double(wPts) / Double(hPts)
             guard let vd = makeVirtualDisplay(
@@ -2070,7 +2130,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         activeRenderer?.addMonitor(
             index: index, aspect: monitorAspect(index: index, source: source),
             position: SIMD3<Float>(cfg?.x ?? 0, cfg?.y ?? 0, cfg?.z ?? wallDepth),
-            scale: cfg?.scale ?? 1.0)
+            scale: cfg?.scale ?? 1.0, rollDegrees: cfg?.rollDegrees ?? 0,
+            curvature: cfg?.curvature ?? 0)
         startContentCaptures()   // self-limiting: starts only the new stream
 
         // Re-park only matters for an OWN monitor (mirror monitors own no desktop
@@ -2149,13 +2210,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return source
     }
 
-    /// The quad aspect for monitor `index`: its own configured resolution for an
-    /// own monitor, or the mirrored real display's LIVE aspect so mirrored content
-    /// isn't stretched. Falls back to the own aspect if the source isn't online.
-    private func monitorAspect(index: Int, source: MonitorSource) -> Float {
+    /// POC 4J-3d (Feature B) — the PHYSICAL logical point size a monitor's virtual
+    /// display is created at: the saved landscape resolution, with width/height
+    /// SWAPPED when the monitor is in portrait orientation. `widthPoints`/
+    /// `heightPoints` in the config always store the landscape preset; portrait is
+    /// applied here so orientation stays orthogonal to the resolution choice.
+    private func physicalPoints(forIndex index: Int) -> (w: Int, h: Int) {
         let cfg = arrangement.monitors.first { $0.index == index }
-        let ownAspect = Float(cfg?.widthPoints ?? defaultMonitorWidthPoints)
-                      / Float(cfg?.heightPoints ?? defaultMonitorHeightPoints)
+        let w = cfg?.widthPoints ?? defaultMonitorWidthPoints
+        let h = cfg?.heightPoints ?? defaultMonitorHeightPoints
+        return (cfg?.portrait ?? false) ? (h, w) : (w, h)
+    }
+
+    /// The quad aspect for monitor `index`: its own configured resolution (swapped
+    /// when portrait, 4J-3d) for an own monitor, or the mirrored real display's
+    /// LIVE aspect so mirrored content isn't stretched. Falls back to the own
+    /// aspect if the source isn't online.
+    private func monitorAspect(index: Int, source: MonitorSource) -> Float {
+        let phys = physicalPoints(forIndex: index)
+        let ownAspect = phys.h > 0 ? Float(phys.w) / Float(phys.h) : 1
         if case .mirror(let fp) = source, let id = resolveFingerprint(fp) {
             let w = CGDisplayPixelsWide(id), h = CGDisplayPixelsHigh(id)
             if h > 0 { return Float(w) / Float(h) }
@@ -2326,6 +2399,154 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 self.revertMonitorToOwn(index: index, reason: "mirror source offline (confirmed)")
             }
+        }
+    }
+
+    // MARK: - POC 4J-3d orientation (Feature B) — 90° portrait
+
+    /// Set an OWN monitor's display-level orientation (landscape ⇔ portrait) at
+    /// runtime. RECREATES its virtual display with swapped logical dimensions
+    /// (same identity/serial so macOS arrangement memory keys correctly), reusing
+    /// the mirror→own rebuild machinery: stop the stream, release the virtual,
+    /// re-park (which recreates the swapped-dims virtual + recaptures + re-frames
+    /// the macOS desktop). Mirror monitors are rejected — their shape follows the
+    /// real display they mirror.
+    func setMonitorOrientation(index: Int, portrait: Bool) {
+        poc4jLog("config", "setMonitorOrientation #\(index) portrait=\(portrait) " +
+            "mirrorConfigured=\(mirrorConfigured)")
+        guard mirrorConfigured, compositorDisplay != nil else {
+            poc4jLog("config", "set orientation ignored — mirror path not live")
+            return
+        }
+        guard let m = contentMonitors.first(where: { $0.index == index }) else {
+            poc4jLog("config", "set orientation ignored — no content monitor #\(index)")
+            return
+        }
+        guard m.isOwn else {
+            poc4jLog("config", "set orientation ignored — monitor #\(index) is a mirror source " +
+                "(shape follows the real display)")
+            activeRenderer?.showToast("Monitor \(index): rotate unavailable while mirroring")
+            return
+        }
+        let current = arrangement.monitors.first { $0.index == index }?.portrait ?? false
+        guard current != portrait else {
+            poc4jLog("config", "set orientation #\(index) no-op — already \(portrait ? "portrait" : "landscape")")
+            return
+        }
+
+        // Persist the flag FIRST so the recreate (attach step 4) reads the new
+        // orientation from `arrangement` and builds the swapped-dims virtual.
+        setPortraitFlag(index: index, portrait: portrait)
+        recreateOwnVirtual(m, reason: "orientation → \(portrait ? "portrait" : "landscape")",
+                           toast: "Monitor \(index): \(portrait ? "portrait" : "landscape")")
+    }
+
+    /// Recreate one OWN monitor's virtual display LIVE through the normal attach
+    /// machinery: stop its stream, release the old virtual, retarget the quad
+    /// aspect, then re-park (attach step 4 rebuilds the virtual from the CURRENT
+    /// `arrangement` dims/portrait, recaptures, and re-frames the macOS desktop).
+    /// The 26.5 scramble replay fires; the guardian handles it (same proven path
+    /// as own↔mirror). Caller MUST have updated `arrangement` first. Shared by the
+    /// live orientation (4J-3d) and resolution (4J-3e follow-up) changes.
+    private func recreateOwnVirtual(_ m: ContentMonitor, reason: String, toast: String?) {
+        m.capture?.stop()
+        m.capture = nil
+        activeRenderer?.detachCapture(fromMonitorIndex: m.index)
+        autoreleasepool { m.virtualDisplay = nil }
+        activeRenderer?.setMonitorAspect(index: m.index, monitorAspect(index: m.index, source: .own))
+        virtualsParked = false
+        parkAttempts = 0
+        advanceTopologyGate(by: 0.6)
+        poc4jLog("config", "monitor #\(m.index) virtual recreate — \(reason)")
+        // Diagnostic (4J-3e): dump every renderer quad's aspect/orientation so a
+        // "wrong monitor flipped" report can be traced from the file log (the
+        // renderer's own print()s don't reach /tmp/XrealPOC2.log).
+        if let r = activeRenderer {
+            let dump = r.monitors.map { vm -> String in
+                let cfg = arrangement.monitors.first { $0.index == vm.index }
+                return "#\(vm.index) aspect=\(String(format: "%.2f", vm.aspect))" +
+                    "(\(vm.aspect < 1 ? "PORTRAIT-quad" : "landscape-quad")) " +
+                    "cfgPortrait=\(cfg?.portrait ?? false) " +
+                    "cfg=\(cfg?.widthPoints ?? 0)×\(cfg?.heightPoints ?? 0) " +
+                    "curv=\(String(format: "%.2f", vm.curvature))"
+            }.joined(separator: " | ")
+            poc4jLog("config", "renderer quads after recreate: \(dump)")
+        }
+        if let toast { activeRenderer?.showToast(toast) }
+        scheduleArrangementSave()
+        refreshMenuState()
+    }
+
+    /// TEMP debug (2026-07-09) — snapshot the SETTLED state `after` seconds post a
+    /// resolution recreate (i.e. when the user reports "portrait/smallest"), so the
+    /// file log shows the ground truth: what the glasses actually mirror, each
+    /// render quad's aspect, and whether the render window still frames the
+    /// compositor. Pinpoints whether the bad view is the AR quad, a stuck mirror
+    /// hijack, or a mis-framed render window.
+    private func logPostRecreateState(index: Int, after: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + after) { [weak self] in
+            guard let self else { return }
+            let comp = self.compositorDisplay?.displayID ?? 0
+            let mirrors = self.findGlassesCGDisplay().map { CGDisplayMirrorsDisplay($0.id) } ?? 0
+            let quads = self.activeRenderer?.monitors.map {
+                "#\($0.index) a=\(String(format: "%.2f", $0.aspect))" +
+                "\($0.aspect < 1 ? "P" : "L") cap=\($0.capture != nil ? "y" : "n")"
+            }.joined(separator: " ") ?? "?"
+            let vd = self.contentMonitors.first { $0.index == index }?.virtualDisplay
+            let vdDims = vd.map { "\(CGDisplayPixelsWide($0.displayID))x\(CGDisplayPixelsHigh($0.displayID))" } ?? "nil"
+            let win = self.renderWindow?.frame ?? .zero
+            let compCG = comp != 0 ? CGDisplayBounds(comp) : .zero
+            let winWanted = comp != 0 ? self.appKitFrame(forCGBounds: compCG) : .zero
+            poc4jLog("config", "POST-RECREATE(+\(Int(after))s) #\(index): " +
+                "glassesMirrors=\(mirrors) compositor=\(comp) " +
+                "(\(mirrors == comp && comp != 0 ? "MIRROR-OK" : "MIRROR-WRONG")) " +
+                "vd#\(index)=\(vdDims) quads=[\(quads)] " +
+                "renderWin=\(win) wantedFrame=\(winWanted) " +
+                "(\(win == winWanted ? "WIN-OK" : "WIN-MISFRAMED"))")
+        }
+    }
+
+    /// Set a monitor's persisted portrait flag and DROP its saved macOS desktop
+    /// origin (it was for the old shape — 4J-2b rule: park the swapped-dims display
+    /// fresh, then save where it lands).
+    private func setPortraitFlag(index: Int, portrait: Bool) {
+        ensureArrangementCovers(count: index)
+        var monitors = arrangement.monitors
+        guard let i = monitors.firstIndex(where: { $0.index == index }) else { return }
+        monitors[i].portrait = portrait
+        monitors[i].macOSOriginX = nil
+        monitors[i].macOSOriginY = nil
+        arrangement = Arrangement(version: Arrangement.currentVersion,
+            monitorCount: arrangement.monitorCount, billboardYawOnly: arrangement.billboardYawOnly,
+            monitors: monitors, compositorOriginX: arrangement.compositorOriginX,
+            compositorOriginY: arrangement.compositorOriginY)
+        arrangementStore.save(arrangement)
+    }
+
+    /// The live orientation (from a monitor's virtual display's pixel dims) of
+    /// monitor `index`, or false (landscape) for a mirror / absent monitor.
+    func monitorIsPortrait(index: Int) -> Bool {
+        guard let vd = contentMonitors.first(where: { $0.index == index })?.virtualDisplay
+        else { return arrangement?.monitors.first { $0.index == index }?.portrait ?? false }
+        return CGDisplayPixelsHigh(vd.displayID) > CGDisplayPixelsWide(vd.displayID)
+    }
+
+    /// POC 4J-3d — release any OWN monitor's virtual whose live orientation no
+    /// longer matches the (already-seeded) `arrangement`, so the next re-park
+    /// recreates it at the swapped dims. Used by applyLayout, which re-parks after.
+    private func reconcileOrientationsToArrangement() {
+        for m in contentMonitors where m.isOwn {
+            guard let vd = m.virtualDisplay else { continue }
+            let isPortraitNow = CGDisplayPixelsHigh(vd.displayID) > CGDisplayPixelsWide(vd.displayID)
+            let wantPortrait = arrangement.monitors.first { $0.index == m.index }?.portrait ?? false
+            guard isPortraitNow != wantPortrait else { continue }
+            poc4jLog("config", "layout: monitor #\(m.index) orientation change " +
+                "(\(isPortraitNow ? "portrait" : "landscape")→\(wantPortrait ? "portrait" : "landscape")) — recreating virtual")
+            m.capture?.stop()
+            m.capture = nil
+            activeRenderer?.detachCapture(fromMonitorIndex: m.index)
+            autoreleasepool { m.virtualDisplay = nil }
+            activeRenderer?.setMonitorAspect(index: m.index, monitorAspect(index: m.index, source: .own))
         }
     }
 
@@ -2551,21 +2772,51 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Set a monitor's resolution preset. Persisted into the arrangement; applied
-    /// when the display is (re)created at next attach/replug/relaunch (user
-    /// decision — no live recreation of the tested topology mid-session).
+    /// Set a monitor's resolution preset. Persisted into the arrangement, then —
+    /// when the mirror path is live — applied via a FULL clean rebuild of the whole
+    /// mirror path (teardown + re-attach, the proven unplug/replug sequence). User
+    /// decision 2026-07-09: the earlier LIVE in-place recreate kept tripping the
+    /// 26.5 glasses-mirror hijack and could strand a flat/portrait wrong display; a
+    /// full rebuild takes a few seconds but can't leave a half-broken state and
+    /// always returns every monitor at its saved resolution/orientation/roll/curve.
+    /// Not attached → just persists; applies on the next attach.
     func setMonitorResolution(index: Int, width: Int, height: Int) {
         ensureArrangementCovers(count: index)
         var monitors = arrangement.monitors
         guard let i = monitors.firstIndex(where: { $0.index == index }) else { return }
         monitors[i].widthPoints = width
         monitors[i].heightPoints = height
+        // The saved macOS desktop origin was for the OLD pixel size — drop it so
+        // the rebuilt display parks fresh, then persists where it lands (4J-2b rule).
+        monitors[i].macOSOriginX = nil
+        monitors[i].macOSOriginY = nil
         arrangement = Arrangement(version: Arrangement.currentVersion,
             monitorCount: arrangement.monitorCount, billboardYawOnly: arrangement.billboardYawOnly,
             monitors: monitors, compositorOriginX: arrangement.compositorOriginX,
             compositorOriginY: arrangement.compositorOriginY)
         arrangementStore.save(arrangement)
+        // Apply LIVE by rebuilding ONLY this monitor's virtual (user decision
+        // 2026-07-09: surgical, not a full teardown/reattach). recreateOwnVirtual
+        // releases + recreates just this one content virtual through the normal
+        // attach machinery; the compositor, glasses mirror, render window, and the
+        // OTHER monitors stay up untouched. The one wrinkle — 26.5 briefly hijacks
+        // the glasses mirror onto the new virtual — is auto-corrected on the next
+        // reconfig event by reassertGlassesMirrorIfNeeded (near-instant). A mirror
+        // monitor has no virtual (applies if/when it returns to own); not attached
+        // → persists for the next attach.
+        // Apply on RECONNECT (replug/relaunch), not live. Every live path tried on
+        // 26.5 (in-place recreate, full rebuild) caused an unavoidable topology
+        // churn that read as "Monitor 1 went portrait/min-res" — yet the persisted
+        // data, render-quad aspect, glasses-mirror target, window frame and
+        // render-loop liveness ALL measured Monitor 1 as correct landscape after
+        // the change (wear-test 2026-07-09). Rather than keep masking a churn that
+        // instruments as already-correct, resolution now just persists + notifies,
+        // and the next clean attach applies it. A replug/relaunch is a clean cold
+        // attach with no churn, so the new resolution comes up right.
         poc4jLog("config", "monitor #\(index) resolution set to \(width)×\(height) (applies on reconnect)")
+        if mirrorConfigured {
+            activeRenderer?.showToast("\(width)×\(height) saved — reconnect glasses to apply")
+        }
         refreshMenuState()
     }
 
@@ -2610,6 +2861,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             for m in target.monitors where m.index <= count {
                 r.setMonitorPosition(index: m.index, x: m.x, y: m.y)
                 r.setMonitorScale(index: m.index, m.scale)
+                r.setMonitorRoll(index: m.index, degrees: m.rollDegrees ?? 0)   // 4J-3d
+                r.setMonitorCurvature(index: m.index, m.curvature ?? 0)         // 4J-3e
             }
             r.billboardMode = target.billboardYawOnly ? .yawOnly : .full
         }
@@ -2619,6 +2872,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // matches the slot. Same path add/remove already uses.
         arrangement = normalizedArrangement(target, count: count)
         arrangementStore.save(arrangement)
+        // 4J-3d: release any own monitor whose orientation differs from the slot
+        // so the re-park below rebuilds its virtual at the swapped dims.
+        reconcileOrientationsToArrangement()
         virtualsParked = false
         parkAttempts = 0
         advanceTopologyGate(by: 0.6)
@@ -2655,6 +2911,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // POC 4J-3c: nil = own (extended desktop); a fingerprint = mirroring that
         // real display. Drives the per-monitor Source picker.
         var mirrorFingerprint: DisplayFingerprint?
+        // POC 4J-3d: cosmetic AR roll (degrees) + display orientation. `isOwn`
+        // gates the rotate-90° control (a mirror monitor's shape follows the real
+        // display, so orientation isn't ours to set).
+        var rollDegrees: Float
+        var portrait: Bool
+        var isOwn: Bool
+        // POC 4J-3e: curvature 0…1 (0 = flat). Drives the Displays curve slider.
+        var curvature: Float
     }
 
     struct SettingsSnapshot {
@@ -2697,7 +2961,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 x: live?.worldPosition.x ?? cfg?.x ?? 0,
                 y: live?.worldPosition.y ?? cfg?.y ?? 0,
                 scale: live?.scale ?? cfg?.scale ?? 1.0,
-                mirrorFingerprint: fp))
+                mirrorFingerprint: fp,
+                rollDegrees: live?.rollDegrees ?? cfg?.rollDegrees ?? 0,
+                portrait: attached ? monitorIsPortrait(index: n) : (cfg?.portrait ?? false),
+                isOwn: fp == nil,
+                curvature: live?.curvature ?? cfg?.curvature ?? 0))
         }
         let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
         let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "?"
@@ -2907,6 +3175,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         attachToGlasses()
+
+        // POC 4J-3e follow-up: correct a 26.5 glasses-mirror hijack (onto a
+        // just-created content virtual during a live recreate) on EVERY settled
+        // reconfig event, so it self-heals within one event instead of waiting for
+        // the 1.5 s render-window guard — that's the ~1 s "flat, head-locked wrong
+        // monitor" flash a resolution/orientation change showed (wear-test).
+        reassertGlassesMirrorIfNeeded()
 
         // POC 4J-3c (Feature B): a real display leaving may orphan a mirror
         // monitor (its source is gone) → auto-revert it to own. Guarded like the

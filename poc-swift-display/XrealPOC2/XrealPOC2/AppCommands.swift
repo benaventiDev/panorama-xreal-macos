@@ -37,6 +37,9 @@ final class AppCommands {
     private let scaleUpFactor: Float = 1.1
     private let scaleDownFactor: Float = 0.9
     private let ipdStepMeters: Float = 0.001      // debug-only ([/])
+    // POC 4J-3d (Feature A) — fine roll steps (⌘⌥[ / ⌘⌥], ⇧ = coarse).
+    private let fineRollDegrees: Float = 1.0
+    private let coarseRollDegrees: Float = 5.0
 
     init(app: AppDelegate) {
         self.app = app
@@ -67,6 +70,37 @@ final class AppCommands {
 
     func resize(up: Bool) {
         renderer?.adjustSelectedScale(by: up ? scaleUpFactor : scaleDownFactor)
+    }
+
+    // MARK: - POC 4J-3d roll + orientation
+
+    /// Fine-roll the selected monitor (⌘⌥[ / ⌘⌥]). `dir` is −1 (left) / +1
+    /// (right); `coarse` (⇧) picks the 5° step. Cosmetic AR tilt only.
+    func rotateMonitor(_ dir: Int, coarse: Bool) {
+        let step = coarse ? coarseRollDegrees : fineRollDegrees
+        renderer?.rotateSelected(byDegrees: Float(dir) * step)
+    }
+
+    /// Set a monitor's absolute roll in degrees (Settings roll stepper).
+    func setMonitorRoll(index: Int, degrees: Float) {
+        renderer?.setMonitorRoll(index: index, degrees: degrees)
+    }
+
+    /// Reset a monitor's roll to 0° (Settings reset control).
+    func resetMonitorRoll(index: Int) {
+        renderer?.setMonitorRoll(index: index, degrees: 0)
+    }
+
+    /// POC 4J-3e — set a monitor's curvature 0…1 (Settings curve slider; 0 = flat).
+    func setMonitorCurvature(index: Int, _ curvature: Float) {
+        renderer?.setMonitorCurvature(index: index, curvature)
+    }
+
+    /// POC 4J-3d (Feature B) — set a monitor's display-level orientation
+    /// (landscape ⇔ portrait). Recreates the virtual with swapped dims; own
+    /// monitors only (mirror follows the real display). Applied live.
+    func setMonitorOrientation(index: Int, portrait: Bool) {
+        app?.setMonitorOrientation(index: index, portrait: portrait)
     }
 
     /// Debug-only IPD adjust ([/]).
