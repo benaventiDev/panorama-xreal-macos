@@ -145,6 +145,16 @@ class Renderer: NSObject, MTKViewDelegate {
     private let toastHold: Double = 2.2
     private let toastFade: Double = 0.6
 
+    // POC 4J-3e follow-up — a full-FoV, head-locked black cover + "Adjusting
+    // resolution…" caption shown while a monitor's virtual display is rebuilt for a
+    // resolution change. Resizing a live virtual on 26.5 unavoidably churns the
+    // topology (brief mirror-hijack / placeholder), so instead of showing that
+    // mess we mask it behind a deliberate wait screen (user request 2026-07-09).
+    // Timed: a generous hold that outlasts the ~5 s surgical rebuild, then fades.
+    private var adjustingShownAt: CFTimeInterval = 0
+    private let adjustingHold: Double = 5.5
+    private let adjustingFade: Double = 0.8
+
     /// Renders the identify numerals + tutorial caption to textures (cached).
     private var textFactory: TextTextureFactory!
 
@@ -408,6 +418,25 @@ class Renderer: NSObject, MTKViewDelegate {
         toastText = text
         toastShownAt = CACurrentMediaTime()
         print("Toast: \(text)")
+    }
+
+    /// POC 4J-3e follow-up — show the full-view "Adjusting resolution…" wait cover
+    /// (masks the topology churn of a live resolution rebuild). Auto-fades after
+    /// the hold. Call `hideAdjustingResolution()` to end it early once the monitor
+    /// is back.
+    func showAdjustingResolution() {
+        adjustingShownAt = CACurrentMediaTime()
+        print("Adjusting-resolution wait cover shown")
+    }
+
+    /// End the wait cover early (e.g. once the rebuilt monitor's capture is live).
+    func hideAdjustingResolution() {
+        // Leave a short tail so it fades out rather than snapping.
+        let now = CACurrentMediaTime()
+        let visibleFor = now - adjustingShownAt
+        if adjustingShownAt > 0, visibleFor < adjustingHold {
+            adjustingShownAt = now - adjustingHold   // jump to the start of the fade
+        }
     }
 
     /// POC 4J-3b — set the selected/other monitor's ABSOLUTE on-wall position
@@ -831,6 +860,8 @@ class Renderer: NSObject, MTKViewDelegate {
                                          fade: tutorialFade, now: now)
         let toastAlpha = overlayAlpha(shownAt: toastShownAt, hold: toastHold,
                                       fade: toastFade, now: now)
+        let adjustingAlpha = overlayAlpha(shownAt: adjustingShownAt, hold: adjustingHold,
+                                          fade: adjustingFade, now: now)
 
         for eye in eyes {
             encoder.setViewport(eye.viewport)
@@ -938,6 +969,28 @@ class Renderer: NSObject, MTKViewDelegate {
                     * scaleMatrix(lw, lh, 1)
                 drawQuad(encoder: encoder, mvp: vp * model, texture: t,
                          tint: SIMD4<Float>(1, 1, 1, toastAlpha))
+            }
+
+            // "Adjusting resolution…" wait cover (POC 4J-3e) — a HEAD-LOCKED
+            // opaque black quad filling the FoV, with a centered caption, drawn
+            // last so it hides every monitor + the topology churn behind it.
+            // Head-locked (uses the full headRotation, so invRotation·headRotation
+            // = identity → fixed in front of the eye) so it covers wherever the
+            // user looks.
+            if adjustingAlpha > 0 {
+                let cover = headRotation * translationMatrix(SIMD3(0, 0, -1.5))
+                    * scaleMatrix(8, 5, 1)
+                drawQuad(encoder: encoder, mvp: vp * cover, texture: whiteTexture,
+                         tint: SIMD4<Float>(0, 0, 0, adjustingAlpha))
+                if let t = textFactory.texture(for: "Adjusting resolution…", fontSize: 96) {
+                    let ratio = Float(t.width) / Float(t.height)
+                    let lh: Float = 0.12
+                    let lw = lh * ratio
+                    let model = headRotation * translationMatrix(SIMD3(0, 0, -1.4))
+                        * scaleMatrix(lw, lh, 1)
+                    drawQuad(encoder: encoder, mvp: vp * model, texture: t,
+                             tint: SIMD4<Float>(1, 1, 1, adjustingAlpha))
+                }
             }
         }
 

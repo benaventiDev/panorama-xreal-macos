@@ -84,6 +84,106 @@ snapshot / applyLayout). Not touched: `project.pbxproj`.
 - No depth buffer (unchanged), so no z-fighting; bulge (≤ ~0.2 m on an ultrawide)
   stays well inside the near plane at the −2 m wall depth.
 
+## Follow-up (same session, 2026-07-09) — live resolution + mirror-hijack guard
+
+**Resolution changes (final: surgical live rebuild of just that monitor).** 4J-3b
+deferred resolution to reconnect; that silent deferral read as "not working." The
+saga (wear-test 2026-07-09), and where it landed:
+1. In-place `recreateOwnVirtual` (rebuild one virtual): ~2 s, but 26.5 briefly
+   hijacks the glasses mirror onto a content virtual → a wrong/flat display flash.
+   Fixed the recovery with `reassertGlassesMirrorIfNeeded` called from EVERY
+   reconfig event (near-instant correction).
+2. Full `teardownMirrorArchitecture`+reattach: rock-solid but a ~12–15 s cold
+   rebuild (all monitors) — user: "looks like you kill the app then restart it."
+   Rejected.
+3. **Final (user decision): surgical live** — `setMonitorResolution` persists the
+   new dims (drops the stale macOS origin) then calls `recreateOwnVirtual` for that
+   ONE own monitor. Only its virtual is released+recreated (~1–2 s of placeholder);
+   the compositor, glasses mirror, render window, and the other monitors stay up.
+   The mirror-hijack wrinkle is auto-corrected on the next reconfig event. Mirror
+   monitor → applies if/when it returns to own; not attached → persists for the
+   next attach. Orientation (portrait) + roll + curve are also live in-place.
+   `rebuildMirrorArchitecture` (the full-rebuild path) was removed.
+4. **Wait-cover (user request).** Tried masking the churn with a full-FoV
+   head-locked black "Adjusting resolution…" cover (`Renderer.showAdjustingResolution`).
+   The user still saw Monitor 1 end up "portrait, minimum resolution" *through/after*
+   the cover.
+5. **Deep instrumentation (`logPostRecreateState`, +4 s snapshot).** Logged the
+   SETTLED state at the moment the user reports the bad view. Every layer measured
+   CORRECT: persisted data `portrait:false 2560×1440`; render quad `#1 a=1.78L`
+   (landscape); `glassesMirrors == compositor` (MIRROR-OK); render window framed
+   (WIN-OK); render loop alive (~58 fps). The only portrait panel is Monitor 3
+   (which the user set portrait, and it's ~1.8× larger / more central). i.e. the
+   live-change end state instruments as already-correct — the "portrait" is the
+   unavoidable topology-churn transient + a which-panel effect, not a wrong quad.
+6. **FINAL for this session (user decision): apply on RECONNECT.** Since no live
+   path could be made both clean and provably-correct-looking on 26.5,
+   `setMonitorResolution` now just persists the new dims + shows a toast
+   ("… saved — reconnect glasses to apply"); the next clean cold attach
+   (replug/relaunch) applies it correctly. **User-confirmed working** ("now it
+   works … only after you restart the app, not ideal but works"). Orientation
+   (portrait) + roll + curve remain LIVE in-place (they work).
+
+**Staged for the follow-up session (present, but NOT wired):** `recreateOwnVirtual`
+(surgical one-monitor rebuild, still used by portrait/roll... actually used by
+orientation), `reassertGlassesMirrorIfNeeded` (per-reconfig mirror-hijack
+correction, still active), `Renderer.showAdjustingResolution()/hideAdjustingResolution()`
++ the black-cover draw, and `logPostRecreateState`. The next session retries LIVE
+resolution with two candidate UXes (see the handoff prompt): (A) full in-process
+teardown+reattach of the mirror path — but the glasses fall back to the native
+EXTENDED-DESKTOP (wallpaper), NOT black, during the gap; (B) keep the compositor +
+mirror alive and paint it black behind "Adjusting resolution…" while rebuilding
+only the content monitor(s) — black almost throughout, except sub-second mirror-
+hijack flashes that can't be provably eliminated (creating a virtual always makes
+26.5 flash the glasses onto it briefly).
+
+**Mirror-hijack guard (bug found in wear-test).** Setting Monitor 2 to 5120×1440
+left the lenses showing a single **flat, head-locked** display. Log root cause:
+the live recreate creates a new content virtual, and macOS 26.5 hijacks the
+glasses' hardware mirror onto it (`glasses … mirrors=243`, expected compositor
+238) — so the glasses show a content display's raw mirror, not the world-locked
+AR render on the compositor. The guardian intentionally does NOT dissolve
+"glasses mirroring one of our own virtuals," and the attach one-shot self-heal
+lost the race to 26.5 re-hijacking. Fix: `reassertGlassesMirrorIfNeeded(comp:)`
+runs from the standing render-window guard (1.5 s timer + active-Space observer)
+AND the manual "Fix Display in Glasses" action — if the glasses are mirroring
+anything other than the compositor, it re-points them (no-op in steady state,
+skipped while our own transactions settle). This turns the one-shot heal into a
+continuous correction, so the hijack self-recovers within ~1.5 s.
+
+**Refinement (2nd report — "works 1 s then flips to a wrong flat/head-locked
+display").** The 1.5 s guard timer left a visible ~1 s window on every
+resolution/orientation change where the lenses showed the raw hijacked content
+virtual (flat, head-locked) before recovering. `reassertGlassesMirrorIfNeeded()`
+is now also called from the tail of EVERY settled reconfig event (many fire
+during a rebuild), so the hijack is corrected within one event (~ms) instead of
+on the timer. Dropped its `originWriteInFlight` guard (the glasses mirror re-point
+is a `.forSession` glasses transaction, independent of the `.permanently` origin
+park, and the hijack lives inside the park-settle window); still skipped while a
+guardian transaction is mid-flight. Diagnostic added: `recreateOwnVirtual` dumps
+every render quad's aspect/orientation to the file log so a "wrong monitor
+flipped" report is traceable (the renderer's own `print()`s don't reach
+`/tmp/XrealPOC2.log`). Confirmed via log that the recreate always builds the
+correct landscape/portrait virtual + the capture-scale cap lets 5120×1440 stream;
+the flip was purely the transient hardware-mirror hijack, now corrected promptly.
+
+**Large-display capture scale (2nd bug found in wear-test).** Setting a PORTRAIT
+Monitor 3 to 5120×1440 → swapped to 1440×5120 → 2880×10240 HiDPI backing; the own
+capture at 2× asked SCK for a 10240-px-tall stream → `SCK start FAILED: Start
+stream failed`, so the monitor sat on the fallback test image while 1 & 2 worked
+(user: "stuck on the initial terminal message"). 2560×1440 portrait (2880×5120
+backing) worked — confirming it's a stream-size limit, not the resolution per se.
+Fix: own capture drops from 2× to 1× when the 2× backing would exceed
+`maxCaptureBackingDimension` (8192; 10240 was observed to fail), keeping the stream
+valid for the big presets (5120-wide landscape OR portrait) at a small sharpness
+cost. Mirror sources were already 1×. The virtual display itself creates fine at
+these sizes — only the capture scale needed the cap.
+
+Known remaining edge (not hit here — the virtual created fine): if a live
+recreate's `makeVirtualDisplay` FAILS, attach step 4 caps by removing that index
+AND every higher one — for a non-tail monitor that would also drop the monitors
+above it. Acceptable for now (curated presets create cleanly); harden if it bites.
+
 ## Merge
 
 Same branch as 4J-3d. After the user confirms the wear-test, fold into the 4J-3d

@@ -86,7 +86,7 @@ private struct DisplaysTab: View {
                                 Text(model.curatedResolutions[i].label).tag(i)
                             }
                         }
-                        Text("Resolution changes apply on reconnect.")
+                        Text("Changing resolution briefly rebuilds the display.")
                             .font(.caption).foregroundStyle(.secondary)
 
                         Stepper(value: Binding(
