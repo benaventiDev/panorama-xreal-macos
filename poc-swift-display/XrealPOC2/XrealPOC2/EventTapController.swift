@@ -40,6 +40,7 @@ enum HotkeyAction {
     case recenterWall                  // ⌘⌥R  (keyCode 15) — rigid group recenter
     case toggleBillboard               // ⌘⌥B  (keyCode 11)
     case toggleMoveMode                // ⌘⌥M  (keyCode 46)
+    case identify                      // ⌘⌥I  (keyCode 34) — identify monitors overlay
     case selectMonitor(Int)            // ⌘⌥1/2/3
     case nudge(dx: Int, dy: Int, coarse: Bool) // ⌘⌥arrows (+⇧ = coarse)
 }
@@ -80,6 +81,13 @@ final class EventTapController {
     /// live. AppDelegate refreshes this from the compositor's current bounds
     /// on every park/reposition/guardian-settle, and clears it on teardown.
     var forbiddenRect: CGRect?
+
+    /// POC 4J-3c — when set, the cursor is warped HERE on entering the forbidden
+    /// rect instead of to "nearest point just outside". Used in the zero-real
+    /// (clamshell) state where the compositor is a far isolated island, so
+    /// "nearest point outside" would land in empty display space and the cursor
+    /// could bounce/get lost. AppDelegate sets it to the main display's centre.
+    var confineFallbackPoint: CGPoint?
 
     /// Invoked on the main thread when a registered global hotkey fires.
     var hotkeyHandler: ((HotkeyAction) -> Void)?
@@ -250,7 +258,10 @@ final class EventTapController {
         guard let rect = forbiddenRect else { return false }
         let loc = event.location // CG global, top-left origin — matches CGDisplayBounds
         guard rect.contains(loc) else { return false }
-        let out = Self.nearestPointOutside(loc, rect: rect)
+        // A fixed fallback (main-display centre) when the forbidden rect is a far
+        // isolated island (zero-real / clamshell); otherwise push to the nearest
+        // edge just outside (lands on an adjacent real/content display).
+        let out = confineFallbackPoint ?? Self.nearestPointOutside(loc, rect: rect)
         CGWarpMouseCursorPosition(out)
         return true
     }
@@ -311,6 +322,7 @@ final class EventTapController {
         case 15 where !shift: action = .recenterWall    // R — rigid group recenter
         case 11 where !shift: action = .toggleBillboard // B
         case 46 where !shift: action = .toggleMoveMode  // M
+        case 34 where !shift: action = .identify        // I
         case 18 where !shift: action = .selectMonitor(1) // 1
         case 19 where !shift: action = .selectMonitor(2) // 2
         case 20 where !shift: action = .selectMonitor(3) // 3

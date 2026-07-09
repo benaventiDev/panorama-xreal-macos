@@ -43,6 +43,16 @@ struct MonitorConfig: Codable {
     // of parking, so the user's desktop layout survives quit/relaunch.
     var macOSOriginX: Int? = nil
     var macOSOriginY: Int? = nil
+    // POC 4J-3c: the capture SOURCE for this AR monitor. All nil (a v1/v2 file, or
+    // the default) → the monitor captures its OWN content virtual display (extended
+    // desktop). When the triple is present, the monitor MIRRORS the REAL display
+    // with that fixed EDID fingerprint (vendor/model/serial) — its own virtual is
+    // released while mirroring. If the fingerprinted display isn't online at
+    // restore, the monitor falls back to `own` (logged). Persisted so a mirror
+    // choice survives quit/relaunch like everything else.
+    var mirrorVendor: UInt32? = nil
+    var mirrorModel: UInt32? = nil
+    var mirrorSerial: UInt32? = nil
 }
 
 /// The whole saved layout. `version` guards future format changes;
@@ -60,9 +70,10 @@ struct Arrangement: Codable {
     var compositorOriginY: Int? = nil
 
     // v1: world-side layout only. v2 (4J-2b): adds the macOS desktop origins so
-    // the System Settings → Displays arrangement is remembered too. Decoding is
-    // tolerant — a v1 file simply has the origin fields absent (→ nil → park).
-    static let currentVersion = 2
+    // the System Settings → Displays arrangement is remembered too. v3 (4J-3c):
+    // adds the per-monitor mirror source fingerprint. Decoding is tolerant — an
+    // older file simply has the newer fields absent (→ nil → park / own).
+    static let currentVersion = 3
 }
 
 final class ArrangementStore {

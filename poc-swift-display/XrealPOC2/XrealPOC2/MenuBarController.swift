@@ -16,6 +16,14 @@
 
 import Cocoa
 
+/// Carried on a Source menu item's representedObject so one selector handles
+/// every monitor × source combination.
+private final class SourceMenuChoice {
+    let index: Int
+    let source: MonitorSource
+    init(index: Int, source: MonitorSource) { self.index = index; self.source = source }
+}
+
 @MainActor
 final class MenuBarController: NSObject, NSMenuDelegate {
 
@@ -77,32 +85,63 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         header.isEnabled = false
         menu.addItem(header)
 
+        let mirrorSources = app?.availableMirrorSources() ?? []
         for n in 1...state.maxMonitors {
-            let item = NSMenuItem(title: "", action: #selector(toggleMonitorSlot(_:)),
-                                  keyEquivalent: "")
-            item.target = self
-            item.tag = n
-            item.indentationLevel = 1
             if n <= state.monitorCount {
-                item.state = .on
-                if n == state.monitorCount {
-                    // The last enabled monitor — clicking removes it (never below 1).
-                    item.title = "Monitor \(n)  ·  2560×1440"
-                    item.isEnabled = state.attached && state.monitorCount > 1
-                } else {
-                    item.title = "Monitor \(n)  ·  2560×1440"
-                    item.isEnabled = false   // can't leave a gap by removing a middle one
+                // Enabled monitor → a submenu: capture Source (own / mirror a real
+                // display) + Remove (tail only). POC 4J-3c.
+                let parent = NSMenuItem(title: "Monitor \(n)", action: nil, keyEquivalent: "")
+                parent.indentationLevel = 1
+                parent.state = .on
+                let sub = NSMenu()
+
+                let srcHeader = NSMenuItem(title: "Source", action: nil, keyEquivalent: "")
+                srcHeader.isEnabled = false
+                sub.addItem(srcHeader)
+
+                let current = app?.monitorSource(index: n) ?? .own
+                let own = NSMenuItem(title: "Extended desktop (own)",
+                                     action: #selector(setSourceItem(_:)), keyEquivalent: "")
+                own.target = self
+                own.representedObject = SourceMenuChoice(index: n, source: .own)
+                own.state = (current == .own) ? .on : .off
+                own.isEnabled = state.attached
+                sub.addItem(own)
+
+                for opt in mirrorSources {
+                    let item = NSMenuItem(title: "Mirror: \(opt.name)",
+                                          action: #selector(setSourceItem(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = SourceMenuChoice(index: n, source: .mirror(opt.fingerprint))
+                    item.state = (current == .mirror(opt.fingerprint)) ? .on : .off
+                    item.isEnabled = state.attached
+                    sub.addItem(item)
                 }
+
+                if n == state.monitorCount && state.monitorCount > 1 {
+                    sub.addItem(.separator())
+                    let remove = NSMenuItem(title: "Remove Monitor",
+                                            action: #selector(removeMonitorItem), keyEquivalent: "")
+                    remove.target = self
+                    remove.isEnabled = state.attached
+                    sub.addItem(remove)
+                }
+                parent.submenu = sub
+                menu.addItem(parent)
             } else if n == state.monitorCount + 1 {
-                item.state = .off
-                item.title = "Monitor \(n)  —  Add"
+                // The next empty slot — clicking adds it.
+                let item = NSMenuItem(title: "Monitor \(n)  —  Add",
+                                      action: #selector(addMonitorItem), keyEquivalent: "")
+                item.target = self
+                item.indentationLevel = 1
                 item.isEnabled = state.attached
+                menu.addItem(item)
             } else {
-                item.state = .off
-                item.title = "Monitor \(n)"
+                let item = NSMenuItem(title: "Monitor \(n)", action: nil, keyEquivalent: "")
+                item.indentationLevel = 1
                 item.isEnabled = false
+                menu.addItem(item)
             }
-            menu.addItem(item)
         }
 
         menu.addItem(.separator())
@@ -122,6 +161,43 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                                key: "b", mods: [.command, .option], enabled: state.attached)
         billboard.state = state.billboardFull ? .on : .off
         menu.addItem(billboard)
+
+        // Identify Monitors (⌘⌥I) — macOS display-identify analogue.
+        menu.addItem(action(#selector(identify), "Identify Monitors", key: "i",
+                            mods: [.command, .option], enabled: state.attached))
+
+        // Fix Display (POC 4J-3c) — re-assert the render view if a window gesture
+        // (Mission Control / show-desktop) left the bare compositor showing.
+        menu.addItem(action(#selector(fixDisplay), "Fix Display in Glasses", key: "",
+                            mods: [], enabled: state.attached))
+
+        menu.addItem(.separator())
+
+        // Layouts submenu (Immersed "Screen Configuration Slots").
+        let layoutsItem = NSMenuItem(title: "Layouts", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        let list = app?.layoutList ?? []
+        if list.isEmpty {
+            let none = NSMenuItem(title: "No saved layouts", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            submenu.addItem(none)
+        } else {
+            for layout in list {
+                let item = NSMenuItem(title: layout.name,
+                                      action: #selector(applyLayoutItem(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = layout.id
+                submenu.addItem(item)
+            }
+        }
+        submenu.addItem(.separator())
+        let save = NSMenuItem(title: "Save Current as Layout…",
+                              action: #selector(saveLayout), keyEquivalent: "")
+        save.target = self
+        save.isEnabled = state.attached && (app?.canSaveLayout ?? false)
+        submenu.addItem(save)
+        layoutsItem.submenu = submenu
+        menu.addItem(layoutsItem)
 
         menu.addItem(.separator())
 
@@ -143,18 +219,38 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Actions (thin dispatch into the command layer)
 
-    @objc private func toggleMonitorSlot(_ sender: NSMenuItem) {
-        let n = sender.tag
-        let count = app?.menuState.monitorCount ?? 0
-        if n == count + 1 {
-            commands.addMonitor()
-        } else if n == count {
-            commands.removeMonitor()
-        }
+    @objc private func addMonitorItem() { commands.addMonitor() }
+    @objc private func removeMonitorItem() { commands.removeMonitor() }
+
+    @objc private func setSourceItem(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? SourceMenuChoice else { return }
+        commands.setMonitorSource(index: choice.index, choice.source)
     }
 
     @objc private func recenter() { commands.recenterWall() }
     @objc private func toggleMoveMode() { commands.toggleMoveMode() }
+    @objc private func identify() { commands.identifyMonitors() }
+    @objc private func fixDisplay() { commands.fixDisplay() }
+
+    @objc private func applyLayoutItem(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        commands.applyLayout(id: id)
+    }
+
+    @objc private func saveLayout() {
+        let alert = NSAlert()
+        alert.messageText = "Save Layout"
+        alert.informativeText = "Name this arrangement (AR placement + macOS monitor order)."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        field.stringValue = "Layout"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            commands.saveCurrentLayout(name: field.stringValue)
+        }
+    }
     @objc private func toggleBillboard() { commands.toggleBillboard() }
     @objc private func openSettings() { app?.openSettings() }
     @objc private func quit() { commands.quit() }

@@ -6,6 +6,9 @@
 import Cocoa
 import CoreGraphics
 import IOKit
+import IOKit.pwr_mgt
+import ServiceManagement
+import SwiftUI
 import simd
 
 // All POC log lines route through pocLog so we can see ordering and timing
@@ -184,6 +187,61 @@ final class FFIWorkThread: NSObject {
     }
 }
 
+/// POC 4J-3c — a display's fixed EDID fingerprint (vendor/model/serial). Stable
+/// across replug and the 2D↔SBS mode switch (FIX1_NOTES); the CG display ID is
+/// NOT stable, so a mirror-source choice is keyed to this and resolved to a live
+/// CGDirectDisplayID on demand.
+struct DisplayFingerprint: Equatable {
+    let vendor: UInt32
+    let model: UInt32
+    let serial: UInt32
+    init(vendor: UInt32, model: UInt32, serial: UInt32) {
+        self.vendor = vendor; self.model = model; self.serial = serial
+    }
+    init(displayID id: CGDirectDisplayID) {
+        self.init(vendor: CGDisplayVendorNumber(id),
+                  model: CGDisplayModelNumber(id),
+                  serial: CGDisplaySerialNumber(id))
+    }
+}
+
+/// POC 4J-3c — where an AR monitor gets its pixels.
+enum MonitorSource: Equatable {
+    case own                          // captures its OWN content virtual display
+    case mirror(DisplayFingerprint)   // captures a REAL display's live content
+}
+
+/// POC 4J-3c — one AR content monitor. Replaces the old index-position-aligned
+/// `contentDisplays` / `screenCaptures` parallel arrays with a single dense,
+/// index-ordered model so a monitor can exist with NO virtual display (mirror
+/// mode). `index` is the identity (1-based, matches "Xreal Monitor <index>" and
+/// the renderer quad) — read it instead of the array offset. The array stays
+/// dense 1…N with tail-only add/remove; a mirror monitor is a present element
+/// with `virtualDisplay == nil`, not a gap.
+final class ContentMonitor {
+    let index: Int
+    var source: MonitorSource
+    var virtualDisplay: CGVirtualDisplay?   // non-nil iff source == .own
+    var capture: ScreenCapture?
+    init(index: Int, source: MonitorSource) {
+        self.index = index
+        self.source = source
+    }
+    var isOwn: Bool { if case .own = source { return true }; return false }
+}
+
+/// Bridge the persisted mirror fingerprint (three optional UInt32s on
+/// MonitorConfig) to the runtime `MonitorSource`.
+extension MonitorConfig {
+    var mirrorFingerprint: DisplayFingerprint? {
+        guard let v = mirrorVendor, let m = mirrorModel, let s = mirrorSerial else { return nil }
+        return DisplayFingerprint(vendor: v, model: m, serial: s)
+    }
+    var monitorSource: MonitorSource {
+        mirrorFingerprint.map { .mirror($0) } ?? .own
+    }
+}
+
 @main
 class AppDelegate: NSObject, NSApplicationDelegate {
 
@@ -215,8 +273,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// identity → macOS keeps each monitor's arrangement side separately.
     private func contentSerial(forIndex index: Int) -> UInt32 { UInt32(index) }
     private var compositorDisplay: CGVirtualDisplay?
-    private var contentDisplays: [CGVirtualDisplay] = []   // index-ordered: monitor 1 == [0]
-    private var screenCaptures: [ScreenCapture] = []
+    // POC 4J-3c: one dense, index-ordered model per AR content monitor (monitor 1
+    // == [0]). Replaces the old parallel `contentDisplays`/`screenCaptures` arrays
+    // so a monitor can be in mirror mode with no virtual display. Each element
+    // owns its (optional) virtual display + (optional) SCK stream.
+    private var contentMonitors: [ContentMonitor] = []
 
     // POC 4J-2 arrangement memory (headline). The world-side layout persists
     // to JSON; the macOS-side arrangement persists via the fixed identities +
@@ -256,9 +317,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // reference §B2). Live-updates from the attach state machine.
     private var menuBar: MenuBarController?
 
-    // POC 4J-3a: placeholder Settings window (4J-3b fills it). Held so it isn't
-    // deallocated while open.
+    // POC 4J-3b: the tabbed Settings window (SwiftUI, hosted). Held so it isn't
+    // deallocated while open; the model is kept in sync via reload().
     private var settingsWindow: NSWindow?
+    private var settingsModel: SettingsModel?
+
+    // POC 4J-3b (Task 3): the first-run welcome window + a latch so attach can
+    // defer to the onboarding flow.
+    private var firstRunWindow: NSWindow?
+    private var pendingFirstRun = false
 
     // POC 4J-3a Move Mode. While active the mouse is captured (decoupled from
     // the cursor) and drives the selected monitor; the renderer draws an
@@ -267,7 +334,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // called from teardown/quit as well as the explicit toggles.
     private var moveModeActive = false
     /// Pointer sensitivity: world metres per point of captured mouse motion.
-    private let moveModeMetersPerPoint: Float = 0.0016
+    /// POC 4J-3b — user-adjustable from Settings (Tracking tab), persisted.
+    private let moveSensitivityKey = "moveModeSensitivity"
+    private let defaultMoveSensitivity: Float = 0.0016
+    var moveModeSensitivity: Float {
+        get {
+            (UserDefaults.standard.object(forKey: moveSensitivityKey) as? Double)
+                .map(Float.init) ?? defaultMoveSensitivity
+        }
+        set { UserDefaults.standard.set(Double(newValue), forKey: moveSensitivityKey) }
+    }
+
+    // POC 4J-3b (Task 2) — named layout slots, persisted beside arrangement.json.
+    private let layoutStore = LayoutStore()
+    private var layouts: [Layout] = []
 
     // Attach state-machine latches. virtualsParked: the post-creation
     // normalization/parking transaction ran (26.5 hijacks the Samsung into
@@ -275,6 +355,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // the glasses currently hardware-mirror the compositor.
     private var virtualsParked = false
     private var mirrorConfigured = false
+
+    // POC 4J-3c (Feature A) — zero-real-display / clamshell handling. When the
+    // last real display leaves the topology (lid closes, monitors unplugged) the
+    // guardian promotes Xreal Monitor 1 to main so the desktop lands in the
+    // glasses; on real-display return the previous main is restored and the layout
+    // re-parked. `zeroRealActive` tracks the edge so we act once per transition.
+    // `lastRealMainFingerprint` remembers which REAL display was main before a
+    // transition so we can put it back. `pmAssertionID` holds an IOPMAssertion
+    // (prevent display sleep) so a closed-lid Mac keeps compositing.
+    private var zeroRealActive = false
+    private var lastRealMainFingerprint: DisplayFingerprint?
+    private var pmAssertionID: IOPMAssertionID = IOPMAssertionID(0)
+    private var pmAssertionHeld = false
+    // Wear-test 2026-07-09: macOS REVERTS main back to the compositor within the
+    // guardian settle window every time we promote Xreal Monitor 1, so the
+    // guardian fired a .permanently reconfig ~1×/s forever (livelock) — which
+    // scrambled the cursor + windows. Back-off: after `zeroRealPromoteMax`
+    // attempts that don't stick, SUSPEND the promotion until a real display
+    // returns, so the guardian goes quiet instead of thrashing.
+    private var zeroRealPromoteAttempts = 0
+    private let zeroRealPromoteMax = 3
+    private var zeroRealPromoteSuspended = false
+
+    // POC 4J-3c: the stereo render window is a shield-level window on the
+    // compositor. macOS window-management gestures (Mission Control, "show
+    // desktop", a Spaces switch) can push it out of the front z-order WITHOUT
+    // firing a display-reconfig event — leaving the compositor's bare desktop
+    // showing in the glasses until a reconnect. This timer + the active-Space
+    // observer re-assert the window to the front (without stealing key focus) so
+    // it self-recovers. Started when the render window is built, stopped on teardown.
+    private var renderWindowGuardTimer: Timer?
+    private var activeSpaceObserver: NSObjectProtocol?
 
     // POC 4J-2b: true while OUR own display-origin transaction (park / restore)
     // is settling. CGCompleteDisplayConfiguration emits .moved events for the
@@ -369,7 +481,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         eventTap.moveDeltaHandler = { [weak self] dx, dy in
             guard let self else { return }
-            let k = self.moveModeMetersPerPoint
+            let k = self.moveModeSensitivity
             // Pointer: +x right, +y DOWN (screen space). Wall: +y UP → negate.
             self.commands.moveSelected(dx: Float(dx) * k, dy: Float(-dy) * k)
         }
@@ -391,11 +503,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // side-by-side layout) BEFORE attach so the virtual-display count and
         // per-monitor resolutions are known when creation begins. The count is
         // capped at what SCK routing supports (maxMonitors).
-        let loaded = arrangementStore.load()
-        let count = min(maxMonitors, max(1, loaded?.monitorCount ?? defaultMonitorCount))
+        layouts = layoutStore.load()
+
+        // "Restore last layout on connect" (Settings, default on) gates whether
+        // the saved arrangement is applied at launch.
+        let savedOnDisk = arrangementStore.load()
+        let loaded = restoreOnConnect ? savedOnDisk : nil
+
+        // POC 4J-3b (Task 3) — first run = nothing saved on disk AND onboarding
+        // not completed. Auto-create just Monitor 1 and show the welcome flow;
+        // otherwise honour the saved/target count.
+        let isFirstRun = (savedOnDisk == nil) && !firstRunComplete
+        let count = isFirstRun ? 1
+            : min(maxMonitors, max(1, loaded?.monitorCount ?? defaultMonitorCount))
         targetMonitorCount = count
         arrangement = normalizedArrangement(loaded, count: count)
-        poc4jLog("config", "target monitor count = \(targetMonitorCount)")
+        poc4jLog("config", "target monitor count = \(targetMonitorCount) " +
+            "(firstRun=\(isFirstRun) restoreOnConnect=\(restoreOnConnect))")
+        pendingFirstRun = isFirstRun
 
         // FIX-1 Step 1 — baseline fingerprint of every display at launch,
         // before any guardian/attach activity touches the arrangement.
@@ -438,6 +563,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         CGDisplayRegisterReconfigurationCallback(displayReconfigCallback, nil)
         pocLog("registered display reconfig callback")
         attachToGlasses()
+
+        // POC 4J-3b (Task 3) — show onboarding after everything else is wired.
+        if pendingFirstRun {
+            showFirstRunWindow()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -463,27 +593,52 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// (virtuals + parking + mirror + render window) is up — probe 4 rule:
     /// all topology work strictly before any capture.
     private func startContentCaptures() {
-        // Self-limiting: only starts streams for content displays that don't yet
-        // have one (screenCaptures is append-aligned 1:1 with contentDisplays,
-        // and we only add/remove at the tail). Safe to call repeatedly — the
-        // first attach starts all of them; a menu-bar "Add Monitor" starts just
-        // the new one.
-        for (i, vd) in contentDisplays.enumerated() where i >= screenCaptures.count {
-            startCapture(for: vd, monitorIndex: i + 1)
+        // Self-limiting: only starts streams for monitors that don't yet have one.
+        // Safe to call repeatedly — the first attach starts all of them; a
+        // menu-bar "Add Monitor" or a source switch starts just the new one.
+        for m in contentMonitors where m.capture == nil {
+            startCapture(for: m)
         }
     }
 
-    /// Wire ONE SCK stream into the renderer for a single content display.
-    private func startCapture(for vd: CGVirtualDisplay, monitorIndex index: Int) {
+    /// Wire ONE SCK stream into the renderer for a single content monitor. The
+    /// capture TARGET depends on the monitor's source: `.own` captures its own
+    /// content virtual display at native pixels (scale 2, 4I-proven for sharp
+    /// text); `.mirror` captures the chosen REAL display at logical points
+    /// (scale 1 — real sources are already high-res, and 2× a 4K source would be
+    /// an 8K stream). A mirror source that's gone offline auto-reverts to own.
+    private func startCapture(for m: ContentMonitor) {
         guard let renderer = currentGameViewController?.renderer else {
             poc4iLog("capture", "skipped — renderer not available")
             return
         }
-        let label = "Monitor \(index)"
-        let displayID = vd.displayID
+        let index = m.index
+        let label: String
+        let displayID: CGDirectDisplayID
+        let scale: Int
+        switch m.source {
+        case .own:
+            guard let vd = m.virtualDisplay else {
+                poc4iLog("capture", "[Monitor \(index)] skipped — own monitor has no virtual display yet")
+                return
+            }
+            label = "Monitor \(index)"
+            displayID = vd.displayID
+            scale = contentCaptureScale
+        case .mirror(let fp):
+            guard let realID = resolveFingerprint(fp) else {
+                poc4iLog("capture", "[Monitor \(index)] mirror source " +
+                    "(vendor=\(fp.vendor) model=\(fp.model)) not online — reverting to own")
+                revertMonitorToOwn(index: index, reason: "mirror source offline at capture")
+                return
+            }
+            label = "Monitor \(index) (mirror id=\(realID))"
+            displayID = realID
+            scale = 1
+        }
         do {
             let capture = try ScreenCapture(device: renderer.device)
-            screenCaptures.append(capture)
+            m.capture = capture
             renderer.attachCapture(capture, toMonitorIndex: index)
             // start() is async (TCC checks, SCK enumeration). On failure the
             // renderer keeps the POC 4A test image for that monitor — the app
@@ -491,12 +646,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             Task {
                 do {
                     try await capture.start(contentDisplayID: displayID,
-                                            captureScale: contentCaptureScale, label: label)
+                                            captureScale: scale, label: label)
                 } catch {
                     poc4iLog("capture", "[\(label)] SCK start FAILED: \(error.localizedDescription)")
                 }
             }
-            poc4iLog("capture", "[\(label)] SCK start dispatched — target content display id=\(displayID)")
+            poc4iLog("capture", "[\(label)] SCK start dispatched — target display id=\(displayID) scale=\(scale)")
         } catch {
             poc4iLog("capture", "[\(label)] SCK init FAILED: \(error.localizedDescription)")
         }
@@ -553,13 +708,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func configureRendererMonitors() {
         guard let renderer = currentGameViewController?.renderer else { return }
         let specs: [(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float)] =
-            (0..<contentDisplays.count).map { i in
-                let index = i + 1
+            contentMonitors.map { m in
+                let index = m.index
                 let cfg = arrangement.monitors.first { $0.index == index }
-                let wPts = cfg?.widthPoints ?? defaultMonitorWidthPoints
-                let hPts = cfg?.heightPoints ?? defaultMonitorHeightPoints
                 return (index: index,
-                        aspect: Float(wPts) / Float(hPts),
+                        aspect: monitorAspect(index: index, source: m.source),
                         position: SIMD3<Float>(cfg?.x ?? 0, cfg?.y ?? 0, cfg?.z ?? wallDepth),
                         scale: cfg?.scale ?? 1.0)
             }
@@ -572,17 +725,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             "billboard=\(arrangement.billboardYawOnly ? "yawOnly" : "full")")
     }
 
-    /// Rebuild `arrangement` from the renderer's live state + the displays'
-    /// identities and save it (debounced). Invoked on every persistable change.
-    private func scheduleArrangementSave() {
-        guard let renderer = currentGameViewController?.renderer else { return }
+    /// Build a fresh Arrangement from the renderer's live state + the displays'
+    /// identities, carrying the macOS desktop origins + resolutions through from
+    /// the current `arrangement`. nil if the renderer isn't up. Used both for the
+    /// debounced save and for capturing the current layout into a slot.
+    private func rebuildArrangementFromRenderer() -> Arrangement? {
+        guard let renderer = currentGameViewController?.renderer else { return nil }
         let snapshot = renderer.arrangementSnapshot()
         var monitors: [MonitorConfig] = []
-        for (i, _) in contentDisplays.enumerated() {
-            let index = i + 1
+        for m in contentMonitors {
+            let index = m.index
             let snap = snapshot.first { $0.index == index }
             let base = arrangement.monitors.first { $0.index == index }
             let pos = snap?.position
+            let (mv, mm, ms) = mirrorFields(for: m.source)
             monitors.append(MonitorConfig(
                 index: index, serial: contentSerial(forIndex: index),
                 widthPoints: base?.widthPoints ?? defaultMonitorWidthPoints,
@@ -592,15 +748,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 z: pos?.z ?? base?.z ?? wallDepth,
                 scale: snap?.scale ?? base?.scale ?? 1.0,
                 // 4J-2b: this is a WORLD-side save (nudge/resize); carry the
-                // macOS desktop origin through untouched so it isn't wiped.
-                macOSOriginX: base?.macOSOriginX,
-                macOSOriginY: base?.macOSOriginY))
+                // macOS desktop origin through untouched so it isn't wiped. A
+                // mirror monitor has no owned desktop rect → nil origin.
+                macOSOriginX: m.isOwn ? base?.macOSOriginX : nil,
+                macOSOriginY: m.isOwn ? base?.macOSOriginY : nil,
+                // 4J-3c: carry the live source through so a world-side save can't
+                // erase the mirror choice.
+                mirrorVendor: mv, mirrorModel: mm, mirrorSerial: ms))
         }
-        arrangement = Arrangement(version: Arrangement.currentVersion,
+        return Arrangement(version: Arrangement.currentVersion,
             monitorCount: monitors.count, billboardYawOnly: renderer.isBillboardYawOnly,
             monitors: monitors,
             compositorOriginX: arrangement.compositorOriginX,
             compositorOriginY: arrangement.compositorOriginY)
+    }
+
+    /// Rebuild `arrangement` from the renderer's live state + the displays'
+    /// identities and save it (debounced). Invoked on every persistable change.
+    private func scheduleArrangementSave() {
+        guard let a = rebuildArrangementFromRenderer() else { return }
+        arrangement = a
         arrangementStore.save(arrangement)
     }
 
@@ -983,10 +1150,47 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let staleModes = staleMirrorModeDisplays(in: displays)
         let glasses = findGlassesCGDisplay() // nil while glasses are a mirror slave
         let glassesIsMain = glasses.map { CGDisplayIsMain($0.id) != 0 } ?? false
-        // Main must be a REAL display — never the glasses, never one of our
-        // virtuals (a scramble replay could promote either).
         let mainID = CGMainDisplayID()
-        let mainIsWrong = isGlassesDisplay(mainID) || isOwnVirtualDisplay(mainID)
+
+        // POC 4J-3c (Feature A): the REAL displays (active, not glasses, not our
+        // virtuals). With ≥1 real, main must be a REAL display (never the glasses,
+        // never a virtual — a scramble replay could promote either). With ZERO
+        // real displays (clamshell / everything unplugged) macOS promotes a
+        // virtual to main; we make sure that's Xreal Monitor 1 so the desktop +
+        // menu bar land in the glasses.
+        let reals = displays.filter {
+            $0.isActive && !isGlassesDisplay($0.id) && !isOwnVirtualDisplay($0.id)
+        }
+        let zeroReal = reals.isEmpty
+        // Remember which real display is main so it can be restored when the real
+        // displays return after a zero-real spell.
+        if !zeroReal, !isGlassesDisplay(mainID), !isOwnVirtualDisplay(mainID) {
+            lastRealMainFingerprint = DisplayFingerprint(displayID: mainID)
+        }
+        let intendedMainID: CGDirectDisplayID?
+        let mainIsWrong: Bool
+        if zeroReal {
+            let intended = zeroRealIntendedMainID()   // Xreal Monitor 1's virtual
+            intendedMainID = intended
+            if let intended, mainID == intended {
+                // Promotion took — reset the back-off so a later revert gets fresh
+                // attempts, and don't re-fix.
+                zeroRealPromoteAttempts = 0
+                zeroRealPromoteSuspended = false
+                mainIsWrong = false
+            } else {
+                // Only keep trying until the back-off suspends us (macOS reverts
+                // main to the compositor otherwise — a ~1×/s livelock, 2026-07-09).
+                mainIsWrong = intended != nil && !zeroRealPromoteSuspended
+            }
+        } else {
+            mainIsWrong = isGlassesDisplay(mainID) || isOwnVirtualDisplay(mainID)
+            let remembered = lastRealMainFingerprint.flatMap { fp in
+                reals.first { DisplayFingerprint(displayID: $0.id) == fp }
+            }
+            intendedMainID = (remembered
+                ?? reals.max { $0.width * $0.height < $1.width * $1.height })?.id
+        }
 
         guard !mirrorSlaves.isEmpty || mainIsWrong || !staleModes.isEmpty else { return false }
 
@@ -1027,28 +1231,50 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 "-> \(def.pixelWidth)x\(def.pixelHeight)@\(def.refreshRate) rc=\(rc.rawValue)")
         }
 
-        if mainIsWrong {
-            // Real displays only — never the glasses, never our virtuals.
-            let others = displays.filter {
-                $0.isActive && !isGlassesDisplay($0.id) && !isOwnVirtualDisplay($0.id)
+        if mainIsWrong, zeroReal {
+            // Zero-real (clamshell): lay the content monitors CONTIGUOUSLY from
+            // (0,0) so Monitor 1 is main (at the origin) AND the cursor can traverse
+            // all of them, and shove the compositor to a far isolated corner so
+            // macOS picks Monitor 1 as main (2026-07-09 wear-test: shoving the
+            // compositor is what let Monitor 1 win). The glasses mirror the
+            // compositor by ID (position-independent); the render window re-frames
+            // on the guardian settle; the real-topology layout is restored by the
+            // re-park when a display returns.
+            zeroRealPromoteAttempts += 1
+            var x: Int32 = 0
+            for m in contentMonitors where m.virtualDisplay != nil {
+                let vd = m.virtualDisplay!
+                let rc = CGConfigureDisplayOrigin(config, vd.displayID, x, 0)
+                fix1Log("guardian: zero-real content #\(m.index) -> (\(x),0) rc=\(rc.rawValue) " +
+                    "(attempt \(zeroRealPromoteAttempts)/\(zeroRealPromoteMax))")
+                x += Int32(CGDisplayPixelsWide(vd.displayID))
             }
-            let intendedMain = others.max { $0.width * $0.height < $1.width * $1.height }
-            if let intendedMain {
-                let rcMain = CGConfigureDisplayOrigin(config, intendedMain.id, 0, 0)
-                fix1Log("guardian: main -> id=\(intendedMain.id) " +
-                    "(\(intendedMain.width)x\(intendedMain.height)) rc=\(rcMain.rawValue)")
-                if let glasses, glassesIsMain {
-                    // Right of ALL real displays: the sum of their widths is
-                    // a guaranteed-clear x even if their exact post-
-                    // transaction origins shift (CG places origins as close
-                    // as possible to the request without overlap).
-                    let rightEdge = others.reduce(Int32(0)) { $0 + Int32($1.width) }
-                    let rcGlasses = CGConfigureDisplayOrigin(config, glasses.id, rightEdge, 0)
-                    fix1Log("guardian: glasses origin -> (\(rightEdge),0) rc=\(rcGlasses.rawValue)")
-                }
-            } else {
-                fix1Log("guardian: main is wrong but no real active display found — skipping main fix")
+            if let comp = compositorDisplay {
+                let rcComp = CGConfigureDisplayOrigin(config, comp.displayID, 6000, 4000)
+                fix1Log("guardian: zero-real compositor -> far corner (6000,4000) rc=\(rcComp.rawValue)")
             }
+            // If macOS still reverts main to the compositor, stop after a few tries
+            // (no livelock). Compositor stays main; the confinement fallback keeps
+            // the cursor recoverable until a real display returns.
+            if zeroRealPromoteAttempts >= zeroRealPromoteMax {
+                zeroRealPromoteSuspended = true
+                fix1Log("guardian: *** zero-real promotion did not stick after " +
+                    "\(zeroRealPromoteMax) attempts — SUSPENDING to avoid a livelock. ***")
+            }
+        } else if mainIsWrong, let intendedMainID {
+            // ≥1 real display: restore the intended (remembered/largest) real main.
+            let rcMain = CGConfigureDisplayOrigin(config, intendedMainID, 0, 0)
+            fix1Log("guardian: main -> id=\(intendedMainID) (largest/remembered real) rc=\(rcMain.rawValue)")
+            if let glasses, glassesIsMain {
+                // Right of ALL real displays: the sum of their widths is a
+                // guaranteed-clear x even if their exact post-transaction origins
+                // shift (CG places origins as close as possible without overlap).
+                let rightEdge = reals.reduce(Int32(0)) { $0 + Int32($1.width) }
+                let rcGlasses = CGConfigureDisplayOrigin(config, glasses.id, rightEdge, 0)
+                fix1Log("guardian: glasses origin -> (\(rightEdge),0) rc=\(rcGlasses.rawValue)")
+            }
+        } else if mainIsWrong {
+            fix1Log("guardian: main is wrong but no intended-main display found — skipping main fix")
         }
 
         guardianInFlight = true
@@ -1147,12 +1373,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             advanceTopologyGate(by: 0.6)
             return
         }
-        // Content monitors, created one per pass with a settle delay (each
-        // creation fires reconfig events, and on 26.5 can hijack a real
-        // monitor into mirroring the new virtual — step 5 + the guardian cure
-        // that). One display per monitor 1…targetMonitorCount.
-        if contentDisplays.count < targetMonitorCount {
-            let index = contentDisplays.count + 1
+        // Ensure a model exists for every monitor 1…targetMonitorCount. Models
+        // are cheap (no topology change) — creating them all in one pass is safe;
+        // only virtual-display CREATION fires reconfig events and needs pacing.
+        // The source comes from the saved arrangement; a mirror whose fingerprint
+        // isn't currently online falls back to `own` (resolvedSource logs it).
+        while contentMonitors.count < targetMonitorCount {
+            let index = contentMonitors.count + 1
+            contentMonitors.append(ContentMonitor(index: index, source: resolvedSource(forIndex: index)))
+        }
+
+        // Step 4: create the virtual display for the first OWN monitor that lacks
+        // one, one per pass with a settle delay (each creation fires reconfig
+        // events, and on 26.5 can hijack a real monitor into mirroring the new
+        // virtual — step 5 + the guardian cure that). MIRROR monitors need no
+        // virtual and no gate, so they're skipped here.
+        if let m = contentMonitors.first(where: { $0.isOwn && $0.virtualDisplay == nil }) {
+            let index = m.index
             let cfg = arrangement.monitors.first { $0.index == index }
             let wPts = cfg?.widthPoints ?? defaultMonitorWidthPoints
             let hPts = cfg?.heightPoints ?? defaultMonitorHeightPoints
@@ -1168,13 +1405,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             ) else {
                 // Cap at what we have so the flow proceeds to park/mirror with
                 // the monitors that DID come up (SCK-routing / creation limit).
-                poc4iLog("topology", "content virtual #\(index) creation FAILED — capping at \(contentDisplays.count) monitor(s)")
-                if contentDisplays.isEmpty { return }
-                targetMonitorCount = contentDisplays.count
+                // Drop the model that couldn't be created and everything past it.
+                poc4iLog("topology", "content virtual #\(index) creation FAILED — capping at \(index - 1) monitor(s)")
+                autoreleasepool { contentMonitors.removeAll { $0.index >= index } }
+                if contentMonitors.isEmpty { return }
+                targetMonitorCount = contentMonitors.count
                 advanceTopologyGate(by: 0.6)
                 return
             }
-            contentDisplays.append(vd)
+            m.virtualDisplay = vd
             poc4iLog("topology", "content virtual #\(index) created id=\(vd.displayID) " +
                 "(\(wPts)x\(hPts)@60 HiDPI, \(wPts * 2)x\(hPts * 2) backing)")
             advanceTopologyGate(by: 0.6)
@@ -1236,9 +1475,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             configureRendererMonitors()
         }
 
-        // Step 8: SCK capture of every content virtual — only now, with the
-        // full topology settled (probe 4 rule). One stream per monitor.
-        if screenCaptures.isEmpty, !contentDisplays.isEmpty {
+        // Step 8: SCK capture of every content monitor — only now, with the
+        // full topology settled (probe 4 rule). One stream per monitor (own →
+        // its virtual, mirror → its real source). Self-limiting.
+        if contentMonitors.contains(where: { $0.capture == nil }) {
             startContentCaptures()
         }
     }
@@ -1324,7 +1564,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     ///  - The compositor is restored to its saved parked origin, else parked in
     ///    the far corner beyond the content monitors; it only hosts our window.
     private func parkVirtualDisplays(glassesID: CGDirectDisplayID) -> Bool {
-        guard let comp = compositorDisplay, !contentDisplays.isEmpty else { return false }
+        guard let comp = compositorDisplay else { return false }
 
         // Convergence backstop: if a saved origin is stale enough that the park
         // transaction keeps failing, drop the saved origins and park fresh so
@@ -1336,8 +1576,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             clearSavedMacOSOrigins()
         }
 
+        // Only OWN monitors have a virtual display with a desktop rect to place;
+        // MIRROR monitors contribute no display here (they capture a real one).
+        let ownVirtuals = contentMonitors.filter { $0.virtualDisplay != nil }
         var ownIDs: Set<CGDirectDisplayID> = [comp.displayID]
-        contentDisplays.forEach { ownIDs.insert($0.displayID) }
+        ownVirtuals.forEach { ownIDs.insert($0.virtualDisplay!.displayID) }
         let displays = enumerateCGDisplays()
         // Real-display rects, for the overlap sanity clamp on a saved origin.
         let realRects = displays
@@ -1371,15 +1614,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // the glasses (drag right → lands on the monitor that's on the right in
         // AR). Monitors WITH a saved desktop origin ignore this — they go back
         // exactly where the user left them.
-        let orderedForDesktop = contentDisplays.enumerated().sorted { lhs, rhs in
-            let lx = arrangement.monitors.first { $0.index == lhs.offset + 1 }?.x ?? 0
-            let rx = arrangement.monitors.first { $0.index == rhs.offset + 1 }?.x ?? 0
+        let orderedForDesktop = ownVirtuals.sorted { lhs, rhs in
+            let lx = arrangement.monitors.first { $0.index == lhs.index }?.x ?? 0
+            let rx = arrangement.monitors.first { $0.index == rhs.index }?.x ?? 0
             return lx < rx
         }
         var allOK = true
         var parkX = Int32(realRight)   // running x for the side-by-side parking
-        for (offset, vd) in orderedForDesktop {
-            let index = offset + 1
+        for m in orderedForDesktop {
+            let index = m.index
+            let vd = m.virtualDisplay!
             let cfg = arrangement.monitors.first { $0.index == index }
             let w = Int32(CGDisplayPixelsWide(vd.displayID))
             let h = Int32(CGDisplayPixelsHigh(vd.displayID))
@@ -1472,21 +1716,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// side fields (x/y/z/scale) are carried through untouched. No-ops if
     /// nothing actually moved so it can be called freely.
     private func captureAndSaveMacOSOrigins(reason: String) {
-        guard let comp = compositorDisplay, !contentDisplays.isEmpty else { return }
+        guard let comp = compositorDisplay, !contentMonitors.isEmpty else { return }
         var monitors: [MonitorConfig] = []
         var changed = false
-        for (i, vd) in contentDisplays.enumerated() {
-            let index = i + 1
-            let origin = CGDisplayBounds(vd.displayID).origin
-            let ox = Int(origin.x.rounded()), oy = Int(origin.y.rounded())
+        for m in contentMonitors {
+            let index = m.index
             var cfg = arrangement.monitors.first { $0.index == index }
                 ?? MonitorConfig(index: index, serial: contentSerial(forIndex: index),
                                  widthPoints: defaultMonitorWidthPoints,
                                  heightPoints: defaultMonitorHeightPoints,
                                  x: 0, y: 0, z: wallDepth, scale: 1.0)
-            if cfg.macOSOriginX != ox || cfg.macOSOriginY != oy { changed = true }
-            cfg.macOSOriginX = ox
-            cfg.macOSOriginY = oy
+            // Keep the persisted source in sync with the live monitor.
+            let (mv, mm, ms) = mirrorFields(for: m.source)
+            cfg.mirrorVendor = mv; cfg.mirrorModel = mm; cfg.mirrorSerial = ms
+            if let vd = m.virtualDisplay {
+                let origin = CGDisplayBounds(vd.displayID).origin
+                let ox = Int(origin.x.rounded()), oy = Int(origin.y.rounded())
+                if cfg.macOSOriginX != ox || cfg.macOSOriginY != oy { changed = true }
+                cfg.macOSOriginX = ox
+                cfg.macOSOriginY = oy
+            } else {
+                // Mirror monitor — no owned desktop rect to snapshot.
+                if cfg.macOSOriginX != nil || cfg.macOSOriginY != nil { changed = true }
+                cfg.macOSOriginX = nil
+                cfg.macOSOriginY = nil
+            }
             monitors.append(cfg)
         }
         let compOrigin = CGDisplayBounds(comp.displayID).origin
@@ -1574,6 +1828,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         window.backgroundColor = .black
         window.hasShadow = false
         window.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+        // POC 4J-3b — keep the stereo render on the compositor no matter what the
+        // WindowServer does with other windows. `.stationary` exempts it from
+        // Exposé / Mission Control AND from macOS's "Click wallpaper to reveal
+        // desktop" shove (Sonoma+), which otherwise slid this window aside and
+        // left the glasses showing the compositor's bare desktop. `.canJoinAllSpaces`
+        // keeps it present on every Space; `.ignoresCycle` hides it from ⌘`.
+        window.collectionBehavior = [.stationary, .canJoinAllSpaces, .ignoresCycle,
+                                     .fullScreenAuxiliary]
 
         // Move the GameViewController off the storyboard window and onto
         // ours so the existing MTKView + Renderer instance (with the wired
@@ -1608,6 +1870,50 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // POC 4J-3a: mirror path is live — refresh the menu bar (status line +
         // enabled actions) now that the glasses are attached.
         refreshMenuState()
+
+        // POC 4J-3c: start the guard that keeps this window front on the compositor
+        // (see reassertRenderWindow) so a window-management gesture can't strand it.
+        startRenderWindowGuard()
+    }
+
+    /// POC 4J-3c — keep the stereo render window front on the compositor. A light
+    /// periodic timer + an active-Space observer call `reassertRenderWindow`, which
+    /// re-orders the window to the front WITHOUT making it key (so it never steals
+    /// keyboard focus from the app the user is working in on a content monitor).
+    private func startRenderWindowGuard() {
+        stopRenderWindowGuard()
+        let t = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.reassertRenderWindow()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        renderWindowGuardTimer = t
+        activeSpaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.reassertRenderWindow()
+        }
+    }
+
+    private func stopRenderWindowGuard() {
+        renderWindowGuardTimer?.invalidate()
+        renderWindowGuardTimer = nil
+        if let obs = activeSpaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            activeSpaceObserver = nil
+        }
+    }
+
+    /// Re-assert the stereo render window to the front of the compositor. Idempotent
+    /// and cheap. `orderFrontRegardless()` raises z-order without making the window
+    /// key — the user's content windows live on the CONTENT monitors, so this never
+    /// disturbs their focus or covers their work. Also re-asserts the shielding
+    /// level + frame in case either drifted. Manual trigger: menu-bar "Fix Display".
+    func reassertRenderWindow() {
+        guard let window = renderWindow, let comp = compositorDisplay, mirrorConfigured else { return }
+        window.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+        let frame = appKitFrame(forCGBounds: CGDisplayBounds(comp.displayID))
+        if window.frame != frame { window.setFrame(frame, display: true) }
+        window.orderFrontRegardless()
     }
 
     /// POC 4J-1 — refresh the cursor-confinement rect from the compositor's
@@ -1617,13 +1923,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateForbiddenRect() {
         guard let comp = compositorDisplay else {
             eventTap.forbiddenRect = nil
+            eventTap.confineFallbackPoint = nil
             return
         }
         let bounds = CGDisplayBounds(comp.displayID)
-        if eventTap.forbiddenRect != bounds {
-            eventTap.forbiddenRect = bounds
-            poc4jLog("confine", "forbidden rect (compositor id=\(comp.displayID)) = \(bounds)")
+        eventTap.forbiddenRect = bounds
+        // POC 4J-3c: in the zero-real (clamshell) state the compositor is shoved
+        // to a far isolated corner, so "nearest point outside" could drop the
+        // cursor into the void (the earlier lost-cursor bug). Give the tap a
+        // guaranteed-valid warp-back target (main display centre = Monitor 1) so
+        // straying onto the compositor bounces the cursor back to the monitors.
+        if zeroRealActive, let m1 = contentMonitors.first(where: { $0.virtualDisplay != nil }) {
+            // Monitor 1's centre — a guaranteed content-monitor point. NOT
+            // CGMainDisplayID(): if the promotion is suspended, macOS's "main" is
+            // still the compositor (the forbidden rect itself), which would warp
+            // the cursor straight back in.
+            let b = CGDisplayBounds(m1.virtualDisplay!.displayID)
+            eventTap.confineFallbackPoint = CGPoint(x: b.midX, y: b.midY)
+        } else {
+            eventTap.confineFallbackPoint = nil
         }
+        poc4jLog("confine", "forbidden rect (compositor id=\(comp.displayID)) = \(bounds)" +
+            (zeroRealActive ? " [zero-real: fallback = main centre]" : ""))
     }
 
     /// The renderer of the currently-hosted GameViewController, or nil if the
@@ -1639,6 +1960,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case .recenterWall:         commands.recenterWall()
         case .toggleBillboard:      commands.toggleBillboard()
         case .toggleMoveMode:       commands.toggleMoveMode()
+        case .identify:             commands.identifyMonitors()
         case .selectMonitor(let n): commands.selectMonitor(n)
         case .nudge(let dx, let dy, let coarse):
             commands.nudge(dx: dx, dy: dy, coarse: coarse)
@@ -1707,72 +2029,82 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             poc4jLog("config", "add monitor ignored — mirror path not live")
             return
         }
-        guard contentDisplays.count < maxMonitors else {
+        guard contentMonitors.count < maxMonitors else {
             poc4jLog("config", "add monitor ignored — already at max (\(maxMonitors))")
             return
         }
-        let index = contentDisplays.count + 1
+        let index = contentMonitors.count + 1
         // Make sure the arrangement carries a config (default slot) for the new
         // monitor before we park + place it.
         ensureArrangementCovers(count: index)
         let cfg = arrangement.monitors.first { $0.index == index }
-        let wPts = cfg?.widthPoints ?? defaultMonitorWidthPoints
-        let hPts = cfg?.heightPoints ?? defaultMonitorHeightPoints
-        let mmH = 335.0
-        let mmW = mmH * Double(wPts) / Double(hPts)
-        guard let vd = makeVirtualDisplay(
-            name: "Xreal Monitor \(index)", productID: contentProductID,
-            serialNum: contentSerial(forIndex: index),
-            widthPoints: UInt32(wPts), heightPoints: UInt32(hPts), hiDPI: true,
-            sizeInMillimeters: CGSize(width: mmW, height: mmH)
-        ) else {
-            poc4jLog("config", "add monitor #\(index) creation FAILED")
-            return
+        let source = resolvedSource(forIndex: index)
+        let monitor = ContentMonitor(index: index, source: source)
+
+        // An OWN monitor needs a virtual display; a MIRROR monitor captures a
+        // real display and creates none.
+        if source == .own {
+            let wPts = cfg?.widthPoints ?? defaultMonitorWidthPoints
+            let hPts = cfg?.heightPoints ?? defaultMonitorHeightPoints
+            let mmH = 335.0
+            let mmW = mmH * Double(wPts) / Double(hPts)
+            guard let vd = makeVirtualDisplay(
+                name: "Xreal Monitor \(index)", productID: contentProductID,
+                serialNum: contentSerial(forIndex: index),
+                widthPoints: UInt32(wPts), heightPoints: UInt32(hPts), hiDPI: true,
+                sizeInMillimeters: CGSize(width: mmW, height: mmH)
+            ) else {
+                poc4jLog("config", "add monitor #\(index) creation FAILED")
+                return
+            }
+            monitor.virtualDisplay = vd
+            poc4iLog("topology", "add monitor #\(index) created id=\(vd.displayID)")
+        } else {
+            poc4iLog("topology", "add monitor #\(index) as mirror source")
         }
-        contentDisplays.append(vd)
-        targetMonitorCount = contentDisplays.count
-        poc4iLog("topology", "add monitor #\(index) created id=\(vd.displayID)")
+        contentMonitors.append(monitor)
+        targetMonitorCount = contentMonitors.count
 
         // Add the quad (existing monitors' positions + textures untouched) and
         // start just this monitor's stream.
         activeRenderer?.addMonitor(
-            index: index, aspect: Float(wPts) / Float(hPts),
+            index: index, aspect: monitorAspect(index: index, source: source),
             position: SIMD3<Float>(cfg?.x ?? 0, cfg?.y ?? 0, cfg?.z ?? wallDepth),
             scale: cfg?.scale ?? 1.0)
         startContentCaptures()   // self-limiting: starts only the new stream
 
-        // Re-park (restores/parks the new display; existing ones keep their
-        // origins). virtualsParked=false + a gate so the just-created display
-        // has time to register before CGConfigureDisplayOrigin (rc=1001 else).
-        virtualsParked = false
-        parkAttempts = 0
-        advanceTopologyGate(by: 0.6)
+        // Re-park only matters for an OWN monitor (mirror monitors own no desktop
+        // rect). virtualsParked=false + a gate so the just-created display has time
+        // to register before CGConfigureDisplayOrigin (rc=1001 else).
+        if monitor.isOwn {
+            virtualsParked = false
+            parkAttempts = 0
+            advanceTopologyGate(by: 0.6)
+        }
 
         scheduleArrangementSave()
         refreshMenuState()
     }
 
     /// Drop the highest-index monitor at runtime (menu-bar "Remove Monitor").
-    /// Stops its stream, removes its quad, releases the virtual display, and
-    /// persists the smaller count. Never drops below one monitor.
+    /// Stops its stream, removes its quad, releases the virtual display (if any),
+    /// and persists the smaller count. Never drops below one monitor.
     func removeMonitor() {
-        guard contentDisplays.count > 1 else {
+        guard contentMonitors.count > 1 else {
             poc4jLog("config", "remove monitor ignored — at minimum (1)")
             return
         }
-        let index = contentDisplays.count   // remove the last
-        if let cap = screenCaptures.last {
-            cap.stop()
-            screenCaptures.removeLast()
-        }
+        let index = contentMonitors.count   // remove the last
         activeRenderer?.removeMonitor(index: index)
-        // Probe 10 sharp edge: the ref IS the display's lifetime — drop it in an
-        // autoreleasepool so it's released promptly.
+        // Probe 10 sharp edge: the CGVirtualDisplay ref IS the display's lifetime
+        // — drop it (and its capture) in an autoreleasepool so it's released
+        // promptly. Nil-safe for a mirror tail (no virtual).
         autoreleasepool {
-            _ = contentDisplays.removeLast()
+            let m = contentMonitors.removeLast()
+            m.capture?.stop()
         }
-        targetMonitorCount = contentDisplays.count
-        poc4iLog("topology", "removed monitor #\(index) (now \(contentDisplays.count))")
+        targetMonitorCount = contentMonitors.count
+        poc4iLog("topology", "removed monitor #\(index) (now \(contentMonitors.count))")
 
         scheduleArrangementSave()   // rebuilds arrangement at the new count
         updateForbiddenRect()
@@ -1783,8 +2115,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// removes one at a time via the machinery above; clamped to 1…maxMonitors.
     func setMonitorCount(_ count: Int) {
         let target = min(maxMonitors, max(1, count))
-        while contentDisplays.count < target { addMonitor() }
-        while contentDisplays.count > target { removeMonitor() }
+        while contentMonitors.count < target { addMonitor() }
+        while contentMonitors.count > target { removeMonitor() }
     }
 
     /// Reconcile `arrangement` up to at least `count` monitors, filling any new
@@ -1794,6 +2126,284 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 || !(1...count).allSatisfy({ i in arrangement.monitors.contains { $0.index == i } })
         else { return }
         arrangement = normalizedArrangement(arrangement, count: count)
+    }
+
+    // MARK: - POC 4J-3c mirror source (Feature B)
+
+    /// Map a MonitorSource to the three optional persisted fingerprint fields.
+    private func mirrorFields(for source: MonitorSource) -> (UInt32?, UInt32?, UInt32?) {
+        if case .mirror(let fp) = source { return (fp.vendor, fp.model, fp.serial) }
+        return (nil, nil, nil)
+    }
+
+    /// The source to use for monitor `index` at (re)creation: the saved source
+    /// from the arrangement, but a mirror whose fingerprinted display isn't
+    /// currently online falls back to `.own` (logged) per the restore rule.
+    private func resolvedSource(forIndex index: Int) -> MonitorSource {
+        let source = arrangement.monitors.first { $0.index == index }?.monitorSource ?? .own
+        if case .mirror(let fp) = source, resolveFingerprint(fp) == nil {
+            poc4jLog("config", "monitor #\(index) saved mirror source " +
+                "(vendor=\(fp.vendor) model=\(fp.model)) not online — falling back to own")
+            return .own
+        }
+        return source
+    }
+
+    /// The quad aspect for monitor `index`: its own configured resolution for an
+    /// own monitor, or the mirrored real display's LIVE aspect so mirrored content
+    /// isn't stretched. Falls back to the own aspect if the source isn't online.
+    private func monitorAspect(index: Int, source: MonitorSource) -> Float {
+        let cfg = arrangement.monitors.first { $0.index == index }
+        let ownAspect = Float(cfg?.widthPoints ?? defaultMonitorWidthPoints)
+                      / Float(cfg?.heightPoints ?? defaultMonitorHeightPoints)
+        if case .mirror(let fp) = source, let id = resolveFingerprint(fp) {
+            let w = CGDisplayPixelsWide(id), h = CGDisplayPixelsHigh(id)
+            if h > 0 { return Float(w) / Float(h) }
+        }
+        return ownAspect
+    }
+
+    /// Resolve a saved fingerprint to a live CGDirectDisplayID, or nil if that
+    /// display isn't currently online. The CG ID is never persisted (it drifts) —
+    /// always looked up fresh (the FIX-1 "resolution/ID lies" doctrine).
+    private func resolveFingerprint(_ fp: DisplayFingerprint) -> CGDirectDisplayID? {
+        // Match any ONLINE display with this fingerprint — deliberately NOT
+        // `isActive`. A display mid-reconfiguration (e.g. during the burst our own
+        // own→mirror switch triggers by releasing a virtual) can transiently read
+        // inactive while still online; requiring isActive here made the auto-revert
+        // misfire and flip the monitor back to own after ~1 s (wear-test
+        // 2026-07-09). A genuinely unplugged display leaves the online list, so it
+        // still resolves to nil correctly.
+        enumerateCGDisplays().first { d in
+            DisplayFingerprint(displayID: d.id) == fp
+        }?.id
+    }
+
+    /// A REAL display a monitor may mirror.
+    struct MirrorSourceOption: Identifiable {
+        let fingerprint: DisplayFingerprint
+        let name: String
+        let id: CGDirectDisplayID
+    }
+
+    /// The REAL displays offered as mirror sources: active, not the glasses, not
+    /// one of our virtuals (compositor + content). Hard-excluding our own vendor
+    /// fingerprint makes capturing the compositor (a feedback loop) impossible.
+    func availableMirrorSources() -> [MirrorSourceOption] {
+        realDisplays().map { d in
+            MirrorSourceOption(fingerprint: DisplayFingerprint(displayID: d.id),
+                               name: displayName(for: d.id), id: d.id)
+        }
+    }
+
+    /// Human-readable product name for a display (NSScreen.localizedName), or a
+    /// fallback if AppKit can't match the CG id.
+    private func displayName(for id: CGDirectDisplayID) -> String {
+        for screen in NSScreen.screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+               CGDirectDisplayID(truncatingIfNeeded: num.intValue) == id {
+                return screen.localizedName
+            }
+        }
+        return "Display \(id)"
+    }
+
+    private func displayName(forFingerprint fp: DisplayFingerprint) -> String {
+        resolveFingerprint(fp).map { displayName(for: $0) } ?? "display"
+    }
+
+    /// The live source of monitor `index` (for the settings/menu read model), or
+    /// `.own` if there's no such monitor yet.
+    func monitorSource(index: Int) -> MonitorSource {
+        contentMonitors.first { $0.index == index }?.source ?? .own
+    }
+
+    /// POC 4J-3c — change one AR monitor's capture source at runtime (Settings /
+    /// menu / command layer). own↔mirror. Touches ONLY this monitor; the others'
+    /// virtuals and streams are undisturbed.
+    func setMonitorSource(index: Int, _ requested: MonitorSource) {
+        let reqDesc: String = { if case .mirror(let fp) = requested { return "mirror(v=\(fp.vendor) m=\(fp.model) s=\(fp.serial))" }; return "own" }()
+        poc4jLog("config", "setMonitorSource #\(index) requested=\(reqDesc) " +
+            "mirrorConfigured=\(mirrorConfigured) compositor=\(compositorDisplay != nil)")
+        guard mirrorConfigured, compositorDisplay != nil else {
+            poc4jLog("config", "set source ignored — mirror path not live")
+            return
+        }
+        guard let m = contentMonitors.first(where: { $0.index == index }) else {
+            poc4jLog("config", "set source ignored — no content monitor #\(index)")
+            return
+        }
+
+        // Validate a requested mirror source; unresolvable → own.
+        var target = requested
+        if case .mirror(let fp) = requested {
+            if let id = resolveFingerprint(fp) {
+                poc4jLog("config", "monitor #\(index) mirror source resolved to id=\(id)")
+            } else {
+                poc4jLog("config", "monitor #\(index) requested mirror source not online — using own")
+                target = .own
+            }
+        }
+        guard target != m.source else {
+            poc4jLog("config", "set source #\(index) no-op — already \(reqDesc)")
+            return
+        }
+        let wasOwn = m.isOwn
+
+        // Stop the current stream (its target is changing) and clear the quad
+        // texture so it falls back to the test image during the switch.
+        m.capture?.stop()
+        m.capture = nil
+        activeRenderer?.detachCapture(fromMonitorIndex: index)
+
+        // Leaving own → release this monitor's virtual so no slot is wasted.
+        if wasOwn { autoreleasepool { m.virtualDisplay = nil } }
+
+        m.source = target
+        activeRenderer?.setMonitorAspect(index: index,
+                                         monitorAspect(index: index, source: target))
+
+        if m.isOwn {
+            // → own: recreate the virtual through the normal attach machinery
+            // (create → re-park → capture). Reuses the add-monitor path.
+            virtualsParked = false
+            parkAttempts = 0
+            advanceTopologyGate(by: 0.6)
+            poc4jLog("config", "monitor #\(index) source → own (extended desktop)")
+            activeRenderer?.showToast("Monitor \(index): extended desktop")
+        } else {
+            // → mirror: no virtual; start the stream on the real display now
+            // (it already exists). No re-park — this monitor owns no desktop rect.
+            startContentCaptures()
+            let name = displayName(forFingerprint: {
+                if case .mirror(let fp) = target { return fp }
+                return DisplayFingerprint(vendor: 0, model: 0, serial: 0)
+            }())
+            poc4jLog("config", "monitor #\(index) source → mirror \(name)")
+            activeRenderer?.showToast("Monitor \(index): mirroring \(name)")
+        }
+        scheduleArrangementSave()
+        refreshMenuState()
+    }
+
+    /// Auto-revert a mirror monitor to own when its source display disappears
+    /// (unplug / lid close) — recreates its virtual through the normal machinery.
+    private func revertMonitorToOwn(index: Int, reason: String) {
+        guard let m = contentMonitors.first(where: { $0.index == index }), !m.isOwn else { return }
+        poc4jLog("config", "monitor #\(index) mirror→own auto-revert (\(reason))")
+        m.capture?.stop()
+        m.capture = nil
+        activeRenderer?.detachCapture(fromMonitorIndex: index)
+        m.source = .own
+        activeRenderer?.setMonitorAspect(index: index, monitorAspect(index: index, source: .own))
+        virtualsParked = false
+        parkAttempts = 0
+        advanceTopologyGate(by: 0.6)
+        activeRenderer?.showToast("Monitor \(index): source gone — extended desktop")
+        scheduleArrangementSave()
+        refreshMenuState()
+    }
+
+    /// Auto-revert every mirror monitor whose source display is no longer online.
+    /// Called from the reconfig handler on a `.removeFlag`, guarded like the
+    /// user-rearrange capture so our own transactions don't false-trigger it.
+    private func revertOrphanedMirrorsIfNeeded() {
+        guard renderWindow != nil, mirrorConfigured, virtualsParked else { return }
+        guard !guardianInFlight, !originWriteInFlight else { return }
+        for m in contentMonitors where !m.isOwn {
+            guard case .mirror(let fp) = m.source, resolveFingerprint(fp) == nil else { continue }
+            // Don't revert on the first miss — the own→mirror switch and other
+            // topology churn briefly perturb enumeration. Re-confirm after a settle
+            // delay and revert ONLY if the source is still gone (a real unplug).
+            let index = m.index
+            poc4jLog("config", "monitor #\(index) mirror source appears offline — confirming in 1.5s")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self,
+                      let mm = self.contentMonitors.first(where: { $0.index == index }),
+                      case .mirror(let fp2) = mm.source, self.resolveFingerprint(fp2) == nil else {
+                    poc4jLog("config", "monitor #\(index) mirror source recovered — no revert")
+                    return
+                }
+                self.revertMonitorToOwn(index: index, reason: "mirror source offline (confirmed)")
+            }
+        }
+    }
+
+    // MARK: - POC 4J-3c zero-real-display / clamshell (Feature A)
+
+    /// Real displays currently online: active, not the glasses, not one of our
+    /// virtuals (compositor + content).
+    private func realDisplays() -> [GlassesCGInfo] {
+        enumerateCGDisplays().filter { d in
+            d.isActive && !isGlassesDisplay(d.id) && !isOwnVirtualDisplay(d.id)
+        }
+    }
+
+    /// The lowest-index OWN monitor's virtual display id — the display we promote
+    /// to macOS main when there are no real displays, so the desktop + menu bar
+    /// land on Xreal Monitor 1 in the glasses.
+    private func zeroRealIntendedMainID() -> CGDirectDisplayID? {
+        contentMonitors.first { $0.virtualDisplay != nil }?.virtualDisplay?.displayID
+    }
+
+    /// Detect the zero-real-display edge (all real displays gone / a real one
+    /// returned) and react: hold/release the display-sleep assertion, and on
+    /// real-display RETURN force a re-park so the saved layout is restored against
+    /// the returned displays. Called at the tail of the reconfig handler (after
+    /// attach). Guardian promotion of Monitor 1 is handled inside the guardian.
+    private func updateZeroRealState() {
+        guard renderWindow != nil, mirrorConfigured else {
+            if pmAssertionHeld { releaseDisplaySleepAssertion(reason: "mirror path down") }
+            zeroRealActive = false
+            return
+        }
+        let zeroReal = realDisplays().isEmpty
+        if zeroReal, !zeroRealActive {
+            zeroRealActive = true
+            zeroRealPromoteAttempts = 0
+            zeroRealPromoteSuspended = false
+            acquireDisplaySleepAssertion(reason: "last real display left")
+            updateForbiddenRect()   // disable confinement (cursor now lives on main)
+            let mainID = CGMainDisplayID()
+            poc4iLog("pace", "*** ZERO REAL DISPLAYS — main is now id=\(mainID) " +
+                "(\(isOwnVirtualDisplay(mainID) ? "our virtual" : "not our virtual")). PROBE: " +
+                "MTKView paces to the MAIN display's refresh; with a virtual main that's the " +
+                "60 Hz virtual. Confirm streams keep delivering + render loop keeps pacing. ***")
+        } else if !zeroReal, zeroRealActive {
+            zeroRealActive = false
+            zeroRealPromoteAttempts = 0
+            zeroRealPromoteSuspended = false
+            releaseDisplaySleepAssertion(reason: "real display returned")
+            updateForbiddenRect()   // re-enable confinement now that a real main exists
+            poc4iLog("topology", "real display returned — re-parking to restore saved layout")
+            virtualsParked = false
+            parkAttempts = 0
+            advanceTopologyGate(by: 0.6)
+        }
+    }
+
+    /// Hold an IOPMAssertion so a closed-lid Mac with no real display keeps
+    /// compositing (the glasses still need the virtuals rendered). Idempotent.
+    private func acquireDisplaySleepAssertion(reason: String) {
+        guard !pmAssertionHeld else { return }
+        let name = "XrealPOC2 — glasses active, no real display" as CFString
+        let rc = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn), name, &pmAssertionID)
+        if rc == kIOReturnSuccess {
+            pmAssertionHeld = true
+            poc4iLog("pace", "IOPM display-sleep assertion ACQUIRED (\(reason)) id=\(pmAssertionID)")
+        } else {
+            poc4iLog("pace", "*** IOPM assertion create FAILED rc=\(rc) ***")
+        }
+    }
+
+    private func releaseDisplaySleepAssertion(reason: String) {
+        guard pmAssertionHeld else { return }
+        let rc = IOPMAssertionRelease(pmAssertionID)
+        pmAssertionHeld = false
+        pmAssertionID = IOPMAssertionID(0)
+        poc4iLog("pace", "IOPM display-sleep assertion RELEASED (\(reason)) rc=\(rc)")
     }
 
     // MARK: - POC 4J-3a menu-bar state
@@ -1813,7 +2423,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var menuState: MenuState {
         let attached = renderWindow != nil && mirrorConfigured
         let connected = imu != nil || attached
-        let count = contentDisplays.isEmpty ? targetMonitorCount : contentDisplays.count
+        let count = contentMonitors.isEmpty ? targetMonitorCount : contentMonitors.count
         let status: String
         if attached {
             status = "Connected · \(count) monitor\(count == 1 ? "" : "s")"
@@ -1839,29 +2449,269 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar?.refresh()
     }
 
-    /// Open the placeholder Settings window (4J-3b fills it with the real
-    /// tabbed panel). Brings the app forward so the window is visible.
+    /// Open the tabbed Settings window (SwiftUI, hosted). Live-applies via the
+    /// command layer; every change persists through the existing stores.
     func openSettings() {
         if settingsWindow == nil {
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 460, height: 300),
-                styleMask: [.titled, .closable, .miniaturizable],
-                backing: .buffered, defer: false)
+            let model = SettingsModel(app: self, commands: commands)
+            settingsModel = model
+            let hosting = NSHostingController(rootView: SettingsView(model: model))
+            let window = NSWindow(contentViewController: hosting)
             window.title = "XrealPOC2 Settings"
+            window.styleMask = [.titled, .closable, .miniaturizable]
             window.isReleasedWhenClosed = false
+            window.setContentSize(NSSize(width: 560, height: 520))
             window.center()
-            let label = NSTextField(labelWithString:
-                "Settings — coming in POC 4J-3b.\n\nThe native tabbed panel (Displays · Layouts · " +
-                "Tracking · Quality) is the next session.\nFor now everything lives in the menu bar " +
-                "and the ⌘⌥ hotkeys.")
-            label.alignment = .center
-            label.frame = NSRect(x: 20, y: 20, width: 420, height: 260)
-            label.maximumNumberOfLines = 0
-            window.contentView?.addSubview(label)
             settingsWindow = window
         }
+        settingsModel?.reload()
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Curated resolution presets (design reference §B3 — a fixed list, not
+    /// free-form). Point sizes; HiDPI backing is 2× (see makeVirtualDisplay).
+    static let curatedResolutions: [(label: String, width: Int, height: Int)] = [
+        ("5120 × 1440  (ultrawide)", 5120, 1440),
+        ("3840 × 1080  (ultrawide)", 3840, 1080),
+        ("2560 × 1440", 2560, 1440),
+        ("1920 × 1080", 1920, 1080),
+    ]
+
+    /// Reveal /tmp/XrealPOC2.log in Finder (About tab).
+    func revealLogFile() {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: "/tmp/XrealPOC2.log")])
+    }
+
+    /// "Run setup again" (About tab) — clear the flag and reopen onboarding.
+    func runSetupAgain() {
+        firstRunComplete = false
+        showFirstRunWindow()
+    }
+
+    /// True once the mirror path is live (used by the first-run "connect" step).
+    var isAttached: Bool { renderWindow != nil && mirrorConfigured }
+
+    // MARK: - POC 4J-3b first-run window (Task 3)
+
+    func showFirstRunWindow() {
+        if firstRunWindow == nil {
+            let hosting = NSHostingController(rootView: FirstRunView(model: FirstRunModel(app: self)))
+            let window = NSWindow(contentViewController: hosting)
+            window.title = "Welcome"
+            window.styleMask = [.titled, .closable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            firstRunWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        firstRunWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Finish (or skip) onboarding: latch the flag, close the window, and — when
+    /// finished normally — show the brief in-AR tutorial overlay.
+    func completeFirstRun(showTutorial: Bool) {
+        firstRunComplete = true
+        firstRunWindow?.close()
+        firstRunWindow = nil
+        if showTutorial { activeRenderer?.showTutorial() }
+        poc4jLog("config", "first-run complete (tutorial=\(showTutorial))")
+    }
+
+    // MARK: - POC 4J-3b Settings-backed preferences
+
+    private let restoreOnConnectKey = "restoreLayoutOnConnect"
+    /// "Restore last layout on connect" (Settings Layouts tab, default on). When
+    /// off, launch ignores the saved arrangement and starts from defaults.
+    var restoreOnConnect: Bool {
+        get { UserDefaults.standard.object(forKey: restoreOnConnectKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: restoreOnConnectKey) }
+    }
+
+    private let firstRunKey = "firstRunComplete"
+    /// Set once the onboarding flow finishes (or is skipped); gates the welcome
+    /// window at launch. "Run setup again" (Settings) resets it.
+    var firstRunComplete: Bool {
+        get { UserDefaults.standard.bool(forKey: firstRunKey) }
+        set { UserDefaults.standard.set(newValue, forKey: firstRunKey) }
+    }
+
+    /// Launch at login via SMAppService (no stored flag — the service is the
+    /// source of truth). Failures are logged, not fatal.
+    var launchAtLogin: Bool {
+        get { SMAppService.mainApp.status == .enabled }
+        set {
+            do {
+                if newValue { try SMAppService.mainApp.register() }
+                else { try SMAppService.mainApp.unregister() }
+                poc4jLog("config", "launch-at-login -> \(newValue)")
+            } catch {
+                poc4jLog("config", "*** launch-at-login toggle failed: \(error) ***")
+            }
+        }
+    }
+
+    /// Set a monitor's resolution preset. Persisted into the arrangement; applied
+    /// when the display is (re)created at next attach/replug/relaunch (user
+    /// decision — no live recreation of the tested topology mid-session).
+    func setMonitorResolution(index: Int, width: Int, height: Int) {
+        ensureArrangementCovers(count: index)
+        var monitors = arrangement.monitors
+        guard let i = monitors.firstIndex(where: { $0.index == index }) else { return }
+        monitors[i].widthPoints = width
+        monitors[i].heightPoints = height
+        arrangement = Arrangement(version: Arrangement.currentVersion,
+            monitorCount: arrangement.monitorCount, billboardYawOnly: arrangement.billboardYawOnly,
+            monitors: monitors, compositorOriginX: arrangement.compositorOriginX,
+            compositorOriginY: arrangement.compositorOriginY)
+        arrangementStore.save(arrangement)
+        poc4jLog("config", "monitor #\(index) resolution set to \(width)×\(height) (applies on reconnect)")
+        refreshMenuState()
+    }
+
+    // MARK: - POC 4J-3b layout slots (Task 2)
+
+    /// (id, name) pairs for the menu-bar submenu + settings table.
+    var layoutList: [(id: UUID, name: String)] { layouts.map { ($0.id, $0.name) } }
+
+    var canSaveLayout: Bool { layouts.count < LayoutStore.maxSlots }
+
+    /// Capture the current arrangement (AR placement + macOS origins + count +
+    /// resolutions) into a new named slot.
+    func saveCurrentLayout(name: String) {
+        guard canSaveLayout else {
+            poc4jLog("config", "save layout ignored — at slot cap (\(LayoutStore.maxSlots))")
+            return
+        }
+        let snap = rebuildArrangementFromRenderer() ?? arrangement!
+        layouts.append(Layout(id: UUID(), name: name, arrangement: snap))
+        layoutStore.save(layouts)
+        refreshMenuState()
+        poc4jLog("config", "saved layout '\(name)' (count=\(snap.monitorCount))")
+    }
+
+    /// Apply a saved slot: step the monitor count via the tested add/remove
+    /// machinery, push every monitor's AR placement + billboard from the slot,
+    /// then re-park so the macOS desktop order follows too.
+    func applyLayout(id: UUID) {
+        guard let layout = layouts.first(where: { $0.id == id }) else { return }
+        let target = layout.arrangement
+        let count = min(maxMonitors, max(1, target.monitorCount))
+
+        // Seed the arrangement (resolutions + saved macOS origins) BEFORE the
+        // count change so any newly-created display is parked with the slot's
+        // identity, then step the count.
+        arrangement = normalizedArrangement(target, count: count)
+        setMonitorCount(count)
+
+        // Force AR placement + billboard from the slot (per-monitor so live
+        // captures aren't disturbed). These fire onArrangementChanged → save.
+        if let r = activeRenderer {
+            for m in target.monitors where m.index <= count {
+                r.setMonitorPosition(index: m.index, x: m.x, y: m.y)
+                r.setMonitorScale(index: m.index, m.scale)
+            }
+            r.billboardMode = target.billboardYawOnly ? .yawOnly : .full
+        }
+
+        // Re-seed (the per-monitor saves above rebuilt `arrangement` from the
+        // renderer, which preserves origins) then re-park so the desktop order
+        // matches the slot. Same path add/remove already uses.
+        arrangement = normalizedArrangement(target, count: count)
+        arrangementStore.save(arrangement)
+        virtualsParked = false
+        parkAttempts = 0
+        advanceTopologyGate(by: 0.6)
+        refreshMenuState()
+        poc4jLog("config", "applied layout '\(layout.name)' (count=\(count))")
+    }
+
+    func renameLayout(id: UUID, to name: String) {
+        guard let i = layouts.firstIndex(where: { $0.id == id }) else { return }
+        layouts[i].name = name
+        layoutStore.save(layouts)
+        refreshMenuState()
+    }
+
+    func deleteLayout(id: UUID) {
+        layouts.removeAll { $0.id == id }
+        layoutStore.save(layouts)
+        refreshMenuState()
+    }
+
+    // MARK: - POC 4J-3b settings snapshot (read model)
+
+    struct MonitorSettings: Identifiable {
+        var id: Int { index }
+        var index: Int
+        var enabled: Bool
+        var isTail: Bool        // the last enabled — the only removable one
+        var canEnable: Bool     // the next empty slot — the only addable one
+        var widthPoints: Int
+        var heightPoints: Int
+        var x: Float
+        var y: Float
+        var scale: Float
+        // POC 4J-3c: nil = own (extended desktop); a fingerprint = mirroring that
+        // real display. Drives the per-monitor Source picker.
+        var mirrorFingerprint: DisplayFingerprint?
+    }
+
+    struct SettingsSnapshot {
+        var monitors: [MonitorSettings]
+        var maxMonitors: Int
+        var attached: Bool
+        var billboardFull: Bool
+        var restoreOnConnect: Bool
+        var launchAtLogin: Bool
+        var moveSensitivity: Float
+        var statusText: String
+        var appVersion: String
+        var logPath: String
+        var renderFPS: Double
+        var layouts: [(id: UUID, name: String)]
+        // POC 4J-3c: the REAL displays a monitor may mirror (own is always offered
+        // implicitly by the UI). Empty when nothing but our virtuals + glasses.
+        var mirrorSources: [MirrorSourceOption]
+    }
+
+    /// Everything the Settings window renders, read fresh from live state.
+    var settingsSnapshot: SettingsSnapshot {
+        let attached = renderWindow != nil && mirrorConfigured
+        let count = contentMonitors.isEmpty ? targetMonitorCount : contentMonitors.count
+        let r = activeRenderer
+        var mons: [MonitorSettings] = []
+        for n in 1...maxMonitors {
+            let cfg = arrangement?.monitors.first { $0.index == n }
+            let live = r?.monitors.first { $0.index == n }
+            // Live source when attached, else the saved one.
+            let source: MonitorSource = attached ? monitorSource(index: n) : (cfg?.monitorSource ?? .own)
+            let fp: DisplayFingerprint? = { if case .mirror(let f) = source { return f }; return nil }()
+            mons.append(MonitorSettings(
+                index: n,
+                enabled: n <= count,
+                isTail: n == count,
+                canEnable: n == count + 1,
+                widthPoints: cfg?.widthPoints ?? defaultMonitorWidthPoints,
+                heightPoints: cfg?.heightPoints ?? defaultMonitorHeightPoints,
+                x: live?.worldPosition.x ?? cfg?.x ?? 0,
+                y: live?.worldPosition.y ?? cfg?.y ?? 0,
+                scale: live?.scale ?? cfg?.scale ?? 1.0,
+                mirrorFingerprint: fp))
+        }
+        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
+        let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "?"
+        return SettingsSnapshot(
+            monitors: mons, maxMonitors: maxMonitors, attached: attached,
+            billboardFull: r.map { !$0.isBillboardYawOnly } ?? false,
+            restoreOnConnect: restoreOnConnect, launchAtLogin: launchAtLogin,
+            moveSensitivity: moveModeSensitivity,
+            statusText: menuState.statusText,
+            appVersion: "\(version) (\(build))",
+            logPath: "/tmp/XrealPOC2.log",
+            renderFPS: r?.measuredFPS ?? 0,
+            layouts: layoutList,
+            mirrorSources: availableMirrorSources())
     }
 
     /// Re-assert the render window's frame from the compositor's CURRENT
@@ -1890,7 +2740,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// probe trap 2: un-mirroring alone wedges the slave's mode and
     /// subsequent mode-sets return CGError(0) as silent no-ops).
     private func teardownMirrorArchitecture(reason: String) {
-        guard compositorDisplay != nil || !contentDisplays.isEmpty || renderWindow != nil else {
+        guard compositorDisplay != nil || !contentMonitors.isEmpty || renderWindow != nil else {
             poc4iLog("teardown", "nothing to tear down reason=\(reason)")
             return
         }
@@ -1911,10 +2761,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // must survive the session.
         eventTap.stop()
 
+        // POC 4J-3c: stop the render-window front-guard + release the display-sleep
+        // assertion — the mirror path is going away.
+        stopRenderWindowGuard()
+        releaseDisplaySleepAssertion(reason: "teardown")
+        zeroRealActive = false
+
         // Capture first — the source displays are about to disappear. Stop
         // every stream and drop the renderer's texture refs.
-        for capture in screenCaptures { capture.stop() }
-        screenCaptures.removeAll()
+        for m in contentMonitors { m.capture?.stop() }
         currentGameViewController?.renderer?.detachAllCaptures()
 
         // Render window down; hand the GameViewController back to the
@@ -1957,7 +2812,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // for the whole process life. Drop ALL of them inside an explicit
         // autoreleasepool so they're gone (≤1 s) deterministically.
         autoreleasepool {
-            contentDisplays.removeAll()
+            contentMonitors.removeAll()
             compositorDisplay = nil
         }
         poc4iLog("teardown", "\(targetMonitorCount) content + compositor virtual displays released")
@@ -2009,7 +2864,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         flags: CGDisplayChangeSummaryFlags
     ) {
         let glassesPresent = findGlassesCGDisplay() != nil
-        let architectureUp = compositorDisplay != nil || !contentDisplays.isEmpty || renderWindow != nil
+        let architectureUp = compositorDisplay != nil || !contentMonitors.isEmpty || renderWindow != nil
         poc4hLog("reconfig",
             "handle display=\(display) flags=[\(describeFlags(flags))] " +
             "glassesPresent=\(glassesPresent) architectureUp=\(architectureUp) " +
@@ -2052,6 +2907,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         attachToGlasses()
+
+        // POC 4J-3c (Feature B): a real display leaving may orphan a mirror
+        // monitor (its source is gone) → auto-revert it to own. Guarded like the
+        // user-rearrange capture so our own transactions don't false-trigger.
+        if flags.contains(.removeFlag) {
+            revertOrphanedMirrorsIfNeeded()
+        }
+
+        // POC 4J-3c (Feature A): detect the zero-real-display edge (all real
+        // displays gone / a real one returned) and react — display-sleep
+        // assertion + re-park on return. After attach so it sees settled state.
+        updateZeroRealState()
 
         // POC 4J-2b: after attach's guardian has had its say, a .moved on one
         // of our own virtual displays that we DIDN'T cause is the user
