@@ -707,7 +707,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// nudges/resizes/toggles persist (debounced).
     private func configureRendererMonitors() {
         guard let renderer = currentGameViewController?.renderer else { return }
-        let specs: [(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float, roll: Float)] =
+        let specs: [(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float, roll: Float, curvature: Float)] =
             contentMonitors.map { m in
                 let index = m.index
                 let cfg = arrangement.monitors.first { $0.index == index }
@@ -715,7 +715,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         aspect: monitorAspect(index: index, source: m.source),
                         position: SIMD3<Float>(cfg?.x ?? 0, cfg?.y ?? 0, cfg?.z ?? wallDepth),
                         scale: cfg?.scale ?? 1.0,
-                        roll: cfg?.rollDegrees ?? 0)
+                        roll: cfg?.rollDegrees ?? 0,
+                        curvature: cfg?.curvature ?? 0)
             }
         renderer.setMonitors(specs)
         renderer.billboardMode = arrangement.billboardYawOnly ? .yawOnly : .full
@@ -740,26 +741,30 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let base = arrangement.monitors.first { $0.index == index }
             let pos = snap?.position
             let (mv, mm, ms) = mirrorFields(for: m.source)
+            // Pre-resolve each field into a typed local — one giant MonitorConfig
+            // literal with this many ?? chains blows the SwiftUI/Swift type-checker
+            // budget (build 2026-07-09).
+            let wPts: Int = base?.widthPoints ?? defaultMonitorWidthPoints
+            let hPts: Int = base?.heightPoints ?? defaultMonitorHeightPoints
+            let px: Float = pos?.x ?? base?.x ?? 0
+            let py: Float = pos?.y ?? base?.y ?? 0
+            let pz: Float = pos?.z ?? base?.z ?? wallDepth
+            let sc: Float = snap?.scale ?? base?.scale ?? 1.0
+            // 4J-2b: WORLD-side save — carry the macOS desktop origin through
+            // untouched (a mirror monitor owns no desktop rect → nil).
+            let ox: Int? = m.isOwn ? base?.macOSOriginX : nil
+            let oy: Int? = m.isOwn ? base?.macOSOriginY : nil
+            // 4J-3d/e: roll + curvature are live renderer values (snapshot);
+            // portrait is a display-level flag owned by the arrangement.
+            let rollD: Float = snap?.roll ?? base?.rollDegrees ?? 0
+            let curv: Float = snap?.curvature ?? base?.curvature ?? 0
             monitors.append(MonitorConfig(
                 index: index, serial: contentSerial(forIndex: index),
-                widthPoints: base?.widthPoints ?? defaultMonitorWidthPoints,
-                heightPoints: base?.heightPoints ?? defaultMonitorHeightPoints,
-                x: pos?.x ?? base?.x ?? 0,
-                y: pos?.y ?? base?.y ?? 0,
-                z: pos?.z ?? base?.z ?? wallDepth,
-                scale: snap?.scale ?? base?.scale ?? 1.0,
-                // 4J-2b: this is a WORLD-side save (nudge/resize); carry the
-                // macOS desktop origin through untouched so it isn't wiped. A
-                // mirror monitor has no owned desktop rect → nil origin.
-                macOSOriginX: m.isOwn ? base?.macOSOriginX : nil,
-                macOSOriginY: m.isOwn ? base?.macOSOriginY : nil,
-                // 4J-3c: carry the live source through so a world-side save can't
-                // erase the mirror choice.
+                widthPoints: wPts, heightPoints: hPts,
+                x: px, y: py, z: pz, scale: sc,
+                macOSOriginX: ox, macOSOriginY: oy,
                 mirrorVendor: mv, mirrorModel: mm, mirrorSerial: ms,
-                // 4J-3d: roll is a live renderer value (snapshot); portrait is a
-                // display-level flag owned by the arrangement — carry it through.
-                rollDegrees: snap?.roll ?? base?.rollDegrees ?? 0,
-                portrait: base?.portrait))
+                rollDegrees: rollD, curvature: curv, portrait: base?.portrait))
         }
         return Arrangement(version: Arrangement.currentVersion,
             monitorCount: monitors.count, billboardYawOnly: renderer.isBillboardYawOnly,
@@ -2075,7 +2080,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         activeRenderer?.addMonitor(
             index: index, aspect: monitorAspect(index: index, source: source),
             position: SIMD3<Float>(cfg?.x ?? 0, cfg?.y ?? 0, cfg?.z ?? wallDepth),
-            scale: cfg?.scale ?? 1.0, rollDegrees: cfg?.rollDegrees ?? 0)
+            scale: cfg?.scale ?? 1.0, rollDegrees: cfg?.rollDegrees ?? 0,
+            curvature: cfg?.curvature ?? 0)
         startContentCaptures()   // self-limiting: starts only the new stream
 
         // Re-park only matters for an OWN monitor (mirror monitors own no desktop
@@ -2723,6 +2729,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 r.setMonitorPosition(index: m.index, x: m.x, y: m.y)
                 r.setMonitorScale(index: m.index, m.scale)
                 r.setMonitorRoll(index: m.index, degrees: m.rollDegrees ?? 0)   // 4J-3d
+                r.setMonitorCurvature(index: m.index, m.curvature ?? 0)         // 4J-3e
             }
             r.billboardMode = target.billboardYawOnly ? .yawOnly : .full
         }
@@ -2777,6 +2784,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var rollDegrees: Float
         var portrait: Bool
         var isOwn: Bool
+        // POC 4J-3e: curvature 0…1 (0 = flat). Drives the Displays curve slider.
+        var curvature: Float
     }
 
     struct SettingsSnapshot {
@@ -2822,7 +2831,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 mirrorFingerprint: fp,
                 rollDegrees: live?.rollDegrees ?? cfg?.rollDegrees ?? 0,
                 portrait: attached ? monitorIsPortrait(index: n) : (cfg?.portrait ?? false),
-                isOwn: fp == nil))
+                isOwn: fp == nil,
+                curvature: live?.curvature ?? cfg?.curvature ?? 0))
         }
         let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
         let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "?"

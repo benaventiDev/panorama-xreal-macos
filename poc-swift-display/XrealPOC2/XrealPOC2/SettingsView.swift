@@ -117,6 +117,18 @@ private struct DisplaysTab: View {
                             Text(String(format: "Roll: %+.0f°", m.rollDegrees))
                         }
 
+                        // POC 4J-3e — panel curvature (0 = flat, the default).
+                        // Bends the long axis into a concave cylinder toward you;
+                        // slide up/down to increase/decrease.
+                        VStack(alignment: .leading) {
+                            Text(m.curvature < 0.005 ? "Curve: Flat"
+                                 : String(format: "Curve: %.0f%%", m.curvature * 100))
+                            Slider(value: Binding(
+                                get: { Double(m.curvature) },
+                                set: { model.setCurvature(index: m.index, Float($0)) }),
+                                in: 0...1)
+                        }
+
                         // POC 4J-3d (Feature B) — 90° portrait orientation. Own
                         // monitors only; a mirror monitor's shape follows the real
                         // display it mirrors.

@@ -118,6 +118,10 @@ final class SettingsModel: ObservableObject {
         commands.setMonitorOrientation(index: index, portrait: portrait)
         reload()
     }
+    func setCurvature(index: Int, _ curvature: Float) {
+        commands.setMonitorCurvature(index: index, curvature)
+        reload()
+    }
     func recenter(index: Int) {
         commands.recenterMonitor(index: index)
         reload()

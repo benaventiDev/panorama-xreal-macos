@@ -27,17 +27,22 @@ final class VirtualMonitor {
     /// wall, and applies in full-billboard mode too. The desktop inside stays
     /// landscape — this only tilts the quad.
     var rollDegrees: Float
+    /// POC 4J-3e — curvature amount in 0…1 (0 = flat, the default). Bends the
+    /// panel into a concave cylinder toward the eye along its LONG axis
+    /// (landscape → horizontal, portrait → vertical). See draw() + the shader.
+    var curvature: Float
     /// The SCK capture feeding this monitor's texture. nil until the stream is
     /// wired (or after teardown); the renderer falls back to the test image.
     var capture: ScreenCapture?
 
     init(index: Int, worldPosition: SIMD3<Float>, scale: Float, aspect: Float,
-         rollDegrees: Float = 0) {
+         rollDegrees: Float = 0, curvature: Float = 0) {
         self.index = index
         self.worldPosition = worldPosition
         self.scale = scale
         self.aspect = aspect
         self.rollDegrees = rollDegrees
+        self.curvature = curvature
     }
 }
 
@@ -48,6 +53,10 @@ class Renderer: NSObject, MTKViewDelegate {
     let pipelineState: MTLRenderPipelineState
     let positionBuffer: MTLBuffer
     let uvBuffer: MTLBuffer
+    /// POC 4J-3e — vertex count of the tessellated unit grid (see init). Drives
+    /// every drawPrimitives call; the grid replaces the old 6-vertex flat quad so
+    /// the vertex shader can bend it into a curve.
+    let quadVertexCount: Int
     let texture: MTLTexture          // POC 4A fallback (test-image.png)
     let whiteTexture: MTLTexture     // 1×1 white, tinted for the selection border
     let samplerState: MTLSamplerState
@@ -90,6 +99,10 @@ class Renderer: NSObject, MTKViewDelegate {
     /// tilt stops reading as an intentional adjustment; the 90° case is the
     /// separate display-level portrait orientation (Feature B), not roll.
     private let maxRollDegrees: Float = 45.0
+    /// POC 4J-3e — maps curvature (0…1) to the panel's edge bulge as a fraction of
+    /// its curved-axis length: at curvature 1 the edges pull ~`curveGain/4` × the
+    /// axis length toward the eye (the shader's parabola peaks at 0.25 in unit z).
+    private let curveGain: Float = 0.5
     /// Selection-highlight border thickness, in world metres, added around the
     /// selected monitor. Constant thickness regardless of monitor size.
     private let borderMargin: Float = 0.012
@@ -211,18 +224,35 @@ class Renderer: NSObject, MTKViewDelegate {
             return nil
         }
 
-        // Unit quad in local space (−0.5…0.5), centered at origin. Per-monitor
-        // world size + placement are applied via the model matrix in draw().
-        let h: Float = 0.5
-        let positions: [SIMD4<Float>] = [
-            SIMD4(-h, -h, 0, 1), SIMD4( h, -h, 0, 1), SIMD4( h,  h, 0, 1),
-            SIMD4(-h, -h, 0, 1), SIMD4( h,  h, 0, 1), SIMD4(-h,  h, 0, 1),
-        ]
-        // UVs flip v (image origin top-left; quad local +y up).
-        let uvs: [SIMD2<Float>] = [
-            SIMD2(0, 1), SIMD2(1, 1), SIMD2(1, 0),
-            SIMD2(0, 1), SIMD2(1, 0), SIMD2(0, 0),
-        ]
+        // POC 4J-3e — a tessellated unit grid in local space (−0.5…0.5), centered
+        // at origin, replacing the old single 6-vertex quad. Subdividing both axes
+        // lets the vertex shader bend the panel into a curve (POC 4J-3e); a flat
+        // monitor (curvature 0) renders it as the same plane as before. Per-monitor
+        // world size + placement + curve depth are applied via the model matrix in
+        // draw(). UV convention matches the old quad: u = x+0.5, v = 0.5−y (image
+        // origin top-left, local +y up).
+        let seg = 24
+        var positions: [SIMD4<Float>] = []
+        var uvs: [SIMD2<Float>] = []
+        positions.reserveCapacity(seg * seg * 6)
+        uvs.reserveCapacity(seg * seg * 6)
+        for iy in 0..<seg {
+            for ix in 0..<seg {
+                let x0 = Float(ix) / Float(seg) - 0.5
+                let x1 = Float(ix + 1) / Float(seg) - 0.5
+                let y0 = Float(iy) / Float(seg) - 0.5
+                let y1 = Float(iy + 1) / Float(seg) - 0.5
+                let u0 = x0 + 0.5, u1 = x1 + 0.5
+                let v0 = 0.5 - y0, v1 = 0.5 - y1
+                positions.append(SIMD4(x0, y0, 0, 1)); uvs.append(SIMD2(u0, v0))
+                positions.append(SIMD4(x1, y0, 0, 1)); uvs.append(SIMD2(u1, v0))
+                positions.append(SIMD4(x1, y1, 0, 1)); uvs.append(SIMD2(u1, v1))
+                positions.append(SIMD4(x0, y0, 0, 1)); uvs.append(SIMD2(u0, v0))
+                positions.append(SIMD4(x1, y1, 0, 1)); uvs.append(SIMD2(u1, v1))
+                positions.append(SIMD4(x0, y1, 0, 1)); uvs.append(SIMD2(u0, v1))
+            }
+        }
+        self.quadVertexCount = positions.count
         guard let pb = device.makeBuffer(bytes: positions,
                                           length: positions.count * MemoryLayout<SIMD4<Float>>.stride,
                                           options: .storageModeShared),
@@ -290,10 +320,10 @@ class Renderer: NSObject, MTKViewDelegate {
     /// Replace the scene's monitors from the (loaded or default) arrangement.
     /// Captures are wired separately via `attachCapture` once the SCK streams
     /// start. Clamps the selection into range.
-    func setMonitors(_ specs: [(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float, roll: Float)]) {
+    func setMonitors(_ specs: [(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float, roll: Float, curvature: Float)]) {
         monitors = specs.map {
             VirtualMonitor(index: $0.index, worldPosition: $0.position, scale: $0.scale,
-                           aspect: $0.aspect, rollDegrees: $0.roll)
+                           aspect: $0.aspect, rollDegrees: $0.roll, curvature: $0.curvature)
         }
         if !monitors.contains(where: { $0.index == selectedIndex }) {
             selectedIndex = monitors.first?.index ?? 1
@@ -309,10 +339,11 @@ class Renderer: NSObject, MTKViewDelegate {
     /// ones (their live positions + capture textures survive). Used by the
     /// menu-bar "Add Monitor" path. Its SCK capture is wired separately.
     func addMonitor(index: Int, aspect: Float, position: SIMD3<Float>, scale: Float,
-                    rollDegrees: Float = 0) {
+                    rollDegrees: Float = 0, curvature: Float = 0) {
         guard !monitors.contains(where: { $0.index == index }) else { return }
         monitors.append(VirtualMonitor(index: index, worldPosition: position,
-                                       scale: scale, aspect: aspect, rollDegrees: rollDegrees))
+                                       scale: scale, aspect: aspect,
+                                       rollDegrees: rollDegrees, curvature: curvature))
         monitors.sort { $0.index < $1.index }
         print("Added monitor #\(index) (now \(monitors.count) in scene)")
     }
@@ -416,6 +447,15 @@ class Renderer: NSObject, MTKViewDelegate {
         onArrangementChanged?()
     }
 
+    /// POC 4J-3e — set a monitor's ABSOLUTE curvature (Settings slider), clamped to
+    /// 0…1 (0 = flat). Persists.
+    func setMonitorCurvature(index: Int, _ curvature: Float) {
+        guard let m = monitors.first(where: { $0.index == index }) else { return }
+        m.curvature = max(0, min(1, curvature))
+        print(String(format: "Monitor %d curvature set: %.2f", index, m.curvature))
+        onArrangementChanged?()
+    }
+
     /// Linear flash-and-fade weight for a timed overlay: 1 during `hold`, ramping
     /// to 0 across `fade`, then 0. Returns 0 if never shown.
     private func overlayAlpha(shownAt: CFTimeInterval, hold: Double, fade: Double,
@@ -488,8 +528,8 @@ class Renderer: NSObject, MTKViewDelegate {
     }
 
     /// Current world placement of every monitor, for serialization.
-    func arrangementSnapshot() -> [(index: Int, position: SIMD3<Float>, scale: Float, roll: Float)] {
-        monitors.map { ($0.index, $0.worldPosition, $0.scale, $0.rollDegrees) }
+    func arrangementSnapshot() -> [(index: Int, position: SIMD3<Float>, scale: Float, roll: Float, curvature: Float)] {
+        monitors.map { ($0.index, $0.worldPosition, $0.scale, $0.rollDegrees, $0.curvature) }
     }
 
     func recenter() {
@@ -811,6 +851,17 @@ class Renderer: NSObject, MTKViewDelegate {
                 let base = translationMatrix(m.worldPosition) * billboardRotation
                     * rotationXMatrix(pitch) * rotationZMatrix(roll)
 
+                // POC 4J-3e — curve along the LONG axis: landscape (aspect ≥ 1)
+                // bends the width (local x), portrait bends the height (local y).
+                // The shader adds a local-z bulge on the selected axis; its
+                // magnitude rides in the model's Z scale (curveGain·curvature·
+                // axis-length), so flat (curvature 0) → zero selector + neutral
+                // Z scale = the same plane as before.
+                let curving = m.curvature > 0.0001
+                let landscape = m.aspect >= 1.0
+                let curveSel: SIMD2<Float> = curving
+                    ? (landscape ? SIMD2(1, 0) : SIMD2(0, 1)) : SIMD2(0, 0)
+
                 if m.index == selectedIndex && selectionAlpha > 0 {
                     // Highlight frame: a slightly larger quad behind the content,
                     // tinted with the highlight colour. Move Mode = persistent,
@@ -819,16 +870,21 @@ class Renderer: NSObject, MTKViewDelegate {
                     let margin = moveModeActive ? borderMargin * 1.1 : borderMargin
                     let rgb = moveModeActive ? moveHighlightColor : highlightColor
                     let color = SIMD4<Float>(rgb.x, rgb.y, rgb.z, selectionAlpha)
+                    let borderExtent = landscape ? widthM + 2 * margin : heightM + 2 * margin
+                    let zB = curving ? curveGain * m.curvature * borderExtent : 1
                     let borderModel = base * scaleMatrix(widthM + 2 * margin,
-                                                         heightM + 2 * margin, 1)
+                                                         heightM + 2 * margin, zB)
                     drawQuad(encoder: encoder, mvp: vp * borderModel,
-                             texture: whiteTexture, tint: color)
+                             texture: whiteTexture, tint: color, curve: curveSel)
                 }
 
-                let contentModel = base * scaleMatrix(widthM, heightM, 1)
+                let contentExtent = landscape ? widthM : heightM
+                let zC = curving ? curveGain * m.curvature * contentExtent : 1
+                let contentModel = base * scaleMatrix(widthM, heightM, zC)
                 let fragmentTexture = m.capture?.latestTexture() ?? texture
                 drawQuad(encoder: encoder, mvp: vp * contentModel,
-                         texture: fragmentTexture, tint: SIMD4<Float>(1, 1, 1, 1))
+                         texture: fragmentTexture, tint: SIMD4<Float>(1, 1, 1, 1),
+                         curve: curveSel)
             }
 
             // Identify overlay (Task 0.3) — a big numeral centred on each monitor,
@@ -895,14 +951,21 @@ class Renderer: NSObject, MTKViewDelegate {
 
     /// Encode one quad. `mvp` and `tint` change per draw; buffers/sampler are
     /// set once by the caller.
+    /// POC 4J-3e — `curve` is the per-axis bend selector (x = width, y = height;
+    /// the non-zero component is 1). (0,0) = flat, used for every overlay so the
+    /// numerals / captions never bend. The bend magnitude is carried by `mvp`'s
+    /// model Z scale (see draw()).
     private func drawQuad(encoder: MTLRenderCommandEncoder, mvp: float4x4,
-                          texture: MTLTexture, tint: SIMD4<Float>) {
+                          texture: MTLTexture, tint: SIMD4<Float>,
+                          curve: SIMD2<Float> = SIMD2(0, 0)) {
         var m = mvp
         var t = tint
+        var c = curve
         encoder.setVertexBytes(&m, length: MemoryLayout<float4x4>.stride, index: 1)
+        encoder.setVertexBytes(&c, length: MemoryLayout<SIMD2<Float>>.stride, index: 3)
         encoder.setFragmentTexture(texture, index: 0)
         encoder.setFragmentBytes(&t, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: quadVertexCount)
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {

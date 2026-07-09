@@ -59,6 +59,9 @@ struct MonitorConfig: Codable {
     // billboard + face-pitch so it's always about the panel's own face, wherever
     // it hangs on the wall.
     var rollDegrees: Float? = nil
+    // POC 4J-3e: per-monitor CURVATURE in 0…1 (0 / nil = flat, the default). Bends
+    // the AR panel into a concave cylinder toward the eye along its long axis.
+    var curvature: Float? = nil
     // POC 4J-3d (Feature B): display-level ORIENTATION. true → this monitor's
     // virtual display is (re)created in PORTRAIT (its logical width/height swapped,
     // e.g. 5120×1440 → 1440×5120). nil/false → landscape. `widthPoints`/
@@ -85,9 +88,10 @@ struct Arrangement: Codable {
     // v1: world-side layout only. v2 (4J-2b): adds the macOS desktop origins so
     // the System Settings → Displays arrangement is remembered too. v3 (4J-3c):
     // adds the per-monitor mirror source fingerprint. v4 (4J-3d): adds per-monitor
-    // roll (degrees) + portrait orientation. Decoding is tolerant — an older file
-    // simply has the newer fields absent (→ nil → park / own / no-tilt / landscape).
-    static let currentVersion = 4
+    // roll (degrees) + portrait orientation. v5 (4J-3e): adds per-monitor
+    // curvature. Decoding is tolerant — an older file simply has the newer fields
+    // absent (→ nil → park / own / no-tilt / landscape / flat).
+    static let currentVersion = 5
 }
 
 final class ArrangementStore {

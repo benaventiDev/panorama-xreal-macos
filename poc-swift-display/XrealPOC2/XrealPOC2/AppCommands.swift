@@ -91,6 +91,11 @@ final class AppCommands {
         renderer?.setMonitorRoll(index: index, degrees: 0)
     }
 
+    /// POC 4J-3e — set a monitor's curvature 0…1 (Settings curve slider; 0 = flat).
+    func setMonitorCurvature(index: Int, _ curvature: Float) {
+        renderer?.setMonitorCurvature(index: index, curvature)
+    }
+
     /// POC 4J-3d (Feature B) — set a monitor's display-level orientation
     /// (landscape ⇔ portrait). Recreates the virtual with swapped dims; own
     /// monitors only (mirror follows the real display). Applied live.
