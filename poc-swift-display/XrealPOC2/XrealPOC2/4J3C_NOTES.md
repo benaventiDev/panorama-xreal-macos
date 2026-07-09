@@ -100,6 +100,24 @@ so the SELECTED monitor's centre lands dead-ahead** (relative layout + depth pre
 and flashes that monitor's border as the visible reference. Workflow: select the target
 monitor, look where you want it, ⌘⌥R.
 
+## View / head-tracking refinements (session feedback 2026-07-09, user-confirmed "beautiful")
+
+Three linked changes in `Renderer.swift`, all in yaw-only (wall-mounted) mode:
+1. **Gravity-vertical wall.** Recenter now zeros only the reference's HEADING (yaw
+   about world-up), keeping pitch/roll gravity-referenced (the AHRS quaternion is
+   gravity-fused). Was `head * ref.inverse` (baked the reference's full pitch/roll
+   into the world → whole wall pitched if you recentered while looking up, and a
+   tiny horizontal-axis tilt on side monitors). Now `head * yawOnly(ref).inverse`.
+2. **Gaze-centered recenter.** On recenter the SELECTED monitor is rigid-shifted
+   (whole group, relative layout preserved) onto the current gaze ray at its depth
+   — it lands exactly where you're looking, not just at the world origin (which is
+   only dead-centre when the gaze is level).
+3. **Face-the-eye pitch.** Each monitor additionally pitches to aim at the eye by
+   its height: flat at eye level, tilting its face down when above / up when below
+   (`facePitch = atan2(y, hypot(x,z))`, rotation about the panel's X axis). Yaw
+   (door) unchanged; full-billboard mode already faces the eye on all axes so it's
+   skipped there. Composes with (2): a recentered monitor is head-on to the gaze.
+
 ## Files
 
 New: this notes file. Modified: `AppDelegate.swift` (core refactor + A + B),

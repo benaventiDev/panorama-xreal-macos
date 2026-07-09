@@ -515,6 +515,28 @@ class Renderer: NSObject, MTKViewDelegate {
         ))
     }
 
+    /// Rotation about the X (horizontal) axis by `angle` radians. Positive tilts a
+    /// panel's face downward (its +Z normal rotates toward −Y).
+    private func rotationXMatrix(_ angle: Float) -> float4x4 {
+        let c = cos(angle), s = sin(angle)
+        return float4x4(columns: (
+            SIMD4(1, 0, 0, 0),
+            SIMD4(0, c, s, 0),
+            SIMD4(0, -s, c, 0),
+            SIMD4(0, 0, 0, 1)
+        ))
+    }
+
+    /// POC 4J-3c — pitch (radians about the panel's horizontal axis) that aims a
+    /// monitor at the eye (origin) vertically, based on its world height: 0 at eye
+    /// level, tilting its face down as it rises, up as it drops. Yaw is handled
+    /// separately by the billboard. Only meaningful in yaw-only mode.
+    private func facePitch(for pos: SIMD3<Float>) -> Float {
+        let horizontal = sqrt(pos.x * pos.x + pos.z * pos.z)
+        guard horizontal > 1e-3 else { return 0 }
+        return atan2(pos.y, horizontal)
+    }
+
     private func scaleMatrix(_ x: Float, _ y: Float, _ z: Float) -> float4x4 {
         return float4x4(columns: (
             SIMD4(x, 0, 0, 0),
@@ -522,6 +544,16 @@ class Renderer: NSObject, MTKViewDelegate {
             SIMD4(0, 0, z, 0),
             SIMD4(0, 0, 0, 1)
         ))
+    }
+
+    /// The heading-only (yaw about world-up = +Y) component of a Metal-frame
+    /// rotation, discarding pitch/roll. Same extraction the yaw-only billboard
+    /// uses; also used to build a heading-only recenter reference so the wall
+    /// stays gravity-vertical.
+    private static func yawOnly(_ q: simd_quatf) -> simd_quatf {
+        let qw = q.real, qx = q.imag.x, qy = q.imag.y, qz = q.imag.z
+        let yaw = atan2(2 * (qw * qy + qx * qz), 1 - 2 * (qy * qy + qx * qx))
+        return simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
     }
 
     // Largest pairwise axis-angle distance in the buffer, in radians.
@@ -605,18 +637,31 @@ class Renderer: NSObject, MTKViewDelegate {
                         print(String(format: "%@ after %.1f s — reference captured", label, elapsed))
                         if !isFirstCapture {
                             // POC 4J-3c: rigid-group shift so the SELECTED monitor's
-                            // centre lands dead-ahead of the (just re-anchored) gaze —
-                            // a predictable, visible reference point. Relative layout
-                            // + depth are preserved; the selection border flashes so
-                            // the anchor is obvious.
+                            // centre lands exactly where you're LOOKING — on the gaze
+                            // ray at the monitor's depth, not just at the world origin
+                            // (which is only dead-centre when the gaze is perfectly
+                            // level). Relative layout + depth preserved; the selection
+                            // border flashes so the anchor is obvious.
                             if let sel = selectedMonitor {
-                                let dx = sel.worldPosition.x, dy = sel.worldPosition.y
-                                if dx != 0 || dy != 0 {
-                                    for m in monitors {
-                                        m.worldPosition.x -= dx
-                                        m.worldPosition.y -= dy
+                                let ned2m = simd_quatf(ix: 0.5, iy: 0.5, iz: -0.5, r: 0.5)
+                                let headMetal = ned2m * predicted * ned2m.inverse
+                                let renderRot = headMetal * Self.yawOnly(headMetal).inverse
+                                let gaze = renderRot.act(SIMD3<Float>(0, 0, -1))
+                                // Intersect the gaze ray (from the eye at origin) with
+                                // the monitor's depth plane. Skip at extreme pitch
+                                // (near-parallel to the plane) to avoid blow-up.
+                                if abs(gaze.z) > 0.2 {
+                                    let t = sel.worldPosition.z / gaze.z   // both negative → t>0
+                                    let targetX = t * gaze.x, targetY = t * gaze.y
+                                    let shiftX = targetX - sel.worldPosition.x
+                                    let shiftY = targetY - sel.worldPosition.y
+                                    if shiftX != 0 || shiftY != 0 {
+                                        for m in monitors {
+                                            m.worldPosition.x += shiftX
+                                            m.worldPosition.y += shiftY
+                                        }
+                                        onArrangementChanged?()
                                     }
-                                    onArrangementChanged?()
                                 }
                             }
                             selectionShownAt = CACurrentMediaTime()
@@ -630,23 +675,26 @@ class Renderer: NSObject, MTKViewDelegate {
             }
 
             if let ref = referenceQuaternion {
-                let relative = predicted * ref.inverse
                 let nedToMetalQuat = simd_quatf(ix: 0.5, iy: 0.5, iz: -0.5, r: 0.5)
-                let renderRot = nedToMetalQuat * relative * nedToMetalQuat.inverse
+                // Absolute head + reference orientations in the Metal frame (Y-up,
+                // gravity-referenced — the IMU's AHRS fuses the accelerometer, so
+                // pitch/roll are absolute and only yaw drifts).
+                let headMetal = nedToMetalQuat * predicted * nedToMetalQuat.inverse
+                let refMetal = nedToMetalQuat * ref * nedToMetalQuat.inverse
+                // POC 4J-3c: remove ONLY the reference's heading (yaw about world-up),
+                // NOT its pitch/roll — so the wall stays truly gravity-vertical no
+                // matter how the head was angled at recenter. Fixes the side-monitor
+                // horizontal-axis tilt and the "whole wall pitched because I
+                // recentered while looking up" case. (Was: `head * ref.inverse`,
+                // which baked the reference's full pitch/roll into the world.)
+                let renderRot = headMetal * Self.yawOnly(refMetal).inverse
                 headRotation = float4x4(renderRot)
 
                 switch billboardMode {
                 case .full:
                     billboardRotation = headRotation
                 case .yawOnly:
-                    let qw = renderRot.real
-                    let qx = renderRot.imag.x
-                    let qy = renderRot.imag.y
-                    let qz = renderRot.imag.z
-                    let yaw = atan2(2 * (qw * qy + qx * qz),
-                                    1 - 2 * (qy * qy + qx * qx))
-                    let yawQuat = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
-                    billboardRotation = float4x4(yawQuat)
+                    billboardRotation = float4x4(Self.yawOnly(renderRot))
                 }
             }
         }
@@ -705,7 +753,12 @@ class Renderer: NSObject, MTKViewDelegate {
             for m in monitors {
                 let widthM = baseMonitorHeight * m.aspect * m.scale
                 let heightM = baseMonitorHeight * m.scale
+                // POC 4J-3c: in yaw-only mode, additionally pitch each panel to face
+                // the eye vertically by its height (level = flat, higher/lower tilt
+                // toward you). Full-billboard already faces the eye on all axes.
+                let pitch = billboardMode == .yawOnly ? facePitch(for: m.worldPosition) : 0
                 let base = translationMatrix(m.worldPosition) * billboardRotation
+                    * rotationXMatrix(pitch)
 
                 if m.index == selectedIndex && selectionAlpha > 0 {
                     // Highlight frame: a slightly larger quad behind the content,
