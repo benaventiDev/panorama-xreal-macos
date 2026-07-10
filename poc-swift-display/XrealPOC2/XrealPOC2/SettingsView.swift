@@ -48,6 +48,20 @@ private struct DisplaysTab: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            // POC 4J-3f — how a resolution change applies while live. A Menu of
+            // Buttons (not a Picker) — Button actions fire reliably in the AR-hosted
+            // window where the Picker's selection binding doesn't (4J-3c finding).
+            Section("Resolution changes") {
+                Menu {
+                    ForEach(AppDelegate.ResolutionApplyMode.allCases, id: \.self) { mode in
+                        Button(mode.label) { model.setResolutionApplyMode(mode) }
+                    }
+                } label: {
+                    Text("Apply: \(model.resolutionApplyMode.label)")
+                }
+                Text("Live (B) rebuilds just the changed monitor behind a black cover. Full rebuild (A) reconnects the whole mirror path (~15 s, shows the desktop). On-reconnect saves now and applies on replug/relaunch.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             ForEach(model.monitors) { m in
                 Section("Monitor \(m.index)") {
                     Toggle("Enabled", isOn: Binding(
