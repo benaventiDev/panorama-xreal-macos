@@ -204,11 +204,12 @@ image] with the right resolution, then again mirroring screen 3"* (fallback = ri
 shape; then the bad SCK frame lands = Monitor 3). Clean attach is always correct —
 only creating a virtual MID-SESSION corrupts SCK's display→stream map (FB17797423).
 
-**Fix:** `recreateOwnVirtual` now stops + detaches EVERY content capture (not just
-the changed one); attach step 8 rebuilds them ALL together against the settled
-display set — the same ordering the (correct) clean attach uses, each start()
-re-fetching SCShareableContent. Diagnostics kept: `CONTENT-PROBE` (f1 + f30),
-`POST-RECREATE`/`-TOPO` (mirror/bounds/capTgt/tex/pos), menu-bar mode selector.
+**Attempted fix that did NOT work (reverted):** stopping + rebuilding ALL content
+captures together on a surgical recreate — SCK still cross-delivered (the corruption
+is process-level, survives in-process capture restarts). **Actual fix:** mode A
+(full teardown + reattach), see OUTCOME. The heavy `CONTENT-PROBE`/`-TOPO`/`tex`/`pos`
+diagnostics were removed after diagnosis; a lightweight `POST-RECREATE` line +
+menu-bar mode selector remain.
 
 ## User verbatim
 
@@ -219,8 +220,43 @@ Runs 2–4: "same as always, still mirrors monitor 3" (across curve=0, move, and
 Settings mode picker — which turned out not to switch the mode; a menu-bar selector
 was added). Run 5: the fallback→Monitor-3 transition quote above.
 
+---
+
+# POC 4J-3g — recenter roll fix + gravity-level wall + FOV centering + progress border
+
+Date: 2026-07-10. Same branch (`poc-4j3f-live-resolution`). Status: **WEAR-TEST PASS
+(user-confirmed 2026-07-10: "It works now").** Four linked head-tracking/recenter
+fixes in `Renderer.swift`:
+
+1. **Gravity-level wall (roll fix).** Recenter after a left/right yaw tilted the
+   whole wall like a diamond. Cause: the reference removed only heading via a Euler
+   `yawOnly` extraction, which couples with pitch and left a residual ROLL in the
+   render frame; the view applied the head's full rotation, tilting the world. Fix:
+   new `rollFree(_:)` reconstructs the orientation from (forward, world-up) — same
+   look direction, zero roll — applied to `renderRot`. The wall is now genuinely
+   gravity-level regardless of yaw; pitch (look up/down) is preserved (forward
+   unchanged).
+2. **Progress border.** The anchor monitor's selection border is held SOLID while a
+   (re)calibration is in flight (`pendingRecenter || referenceQuaternion == nil`) and
+   fades out once the reference locks — a visual reference while holding still.
+3. **Immediate recenter snap.** On ⌘⌥R the wall now moves to the new point of view on
+   the NEXT frame (`immediateRecenter`), then the still-gate REFINES to a stable
+   reference — instead of leaving the monitors at the old spot until calibration
+   finishes.
+4. **FOV centering + initial run == recenter.** The selected (main) monitor's centre
+   is placed on the line of sight (FOV centre) via `centerSelectedMonitorInFOV`, a
+   rigid group shift (relative layout + depth preserved) using the same roll-free
+   frame as the view. The INITIAL calibration now KICKS the exact recenter flow
+   (immediate + refine) on first-capture completion, so it centres identically to
+   ⌘⌥R and — running after the saved arrangement is applied at attach — isn't
+   overwritten. (Earlier one-shot attempts: gaze-centre "slightly off"; world-(0,0)
+   "way off" — both wrong; reusing the recenter flow is what worked.)
+
+Watch-item (carried): live orientation/roll still use the surgical `recreateOwnVirtual`
+(FB17797423 risk); resolution ships via mode A.
+
 ## Merge
 
-After the user confirms, propose folding the whole `poc-4j3d-roll-portrait`
-lineage (4J-3d roll+portrait, 4J-3e curve, 4J-3e resolution-on-reconnect, and this
-4J-3f live resolution) to `main`. Never commit autonomously.
+Propose folding the whole `poc-4j3d-roll-portrait` lineage (4J-3d roll+portrait,
+4J-3e curve, 4J-3e resolution-on-reconnect, 4J-3f live resolution via mode A, and
+4J-3g recenter/centering) to `main`. Never commit autonomously.

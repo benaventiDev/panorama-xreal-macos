@@ -183,6 +183,12 @@ class Renderer: NSObject, MTKViewDelegate {
     private let stabilityAngleThreshold: Float = 2.0 * (.pi / 180.0)
     private var calibrationStartTime: CFAbsoluteTime?
     private var pendingRecenter: Bool = false
+    // POC 4J-3g — on a recenter press, snap the wall to the new point of view on the
+    // NEXT frame (instant feedback / a virtual reference), then let `pendingRecenter`
+    // refine to a stable reference while the anchor border holds. Also set on the
+    // initial calibration so the main monitor lands dead-ahead, not at its last
+    // saved off-to-the-side position.
+    private var immediateRecenter: Bool = false
     // POC 4J-3c — a USER-initiated recenter must always resolve, even if the head
     // never holds still enough for the strict stability gate (natural micro-motion
     // in a worn HMD can keep it from ever capturing). If a pending recenter hasn't
@@ -556,6 +562,32 @@ class Renderer: NSObject, MTKViewDelegate {
         onArrangementChanged?()
     }
 
+    /// POC 4J-3g — rigid-group shift so the SELECTED (main) monitor's CENTRE lands on
+    /// the current line of sight, i.e. dead-centre of the field of view at the moment
+    /// of capture. Using the SAME roll-free rotation the view uses, the monitor's
+    /// centre projects to exactly screen-centre (view-space (0,0)). Relative layout +
+    /// depth preserved, so the whole wall moves as one. Shared by the initial
+    /// calibration, the immediate recenter snap, and the refined recenter capture.
+    private func centerSelectedMonitorInFOV(_ predicted: simd_quatf) {
+        guard let sel = selectedMonitor else { return }
+        let ned2m = simd_quatf(ix: 0.5, iy: 0.5, iz: -0.5, r: 0.5)
+        let headMetal = ned2m * predicted * ned2m.inverse
+        // Match the view's frame (heading removed, roll removed) so the centre lands
+        // precisely at FOV centre regardless of yaw.
+        let renderRot = Self.rollFree(headMetal * Self.yawOnly(headMetal).inverse)
+        let gaze = renderRot.act(SIMD3<Float>(0, 0, -1))
+        guard abs(gaze.z) > 0.2 else { return }        // skip near straight up/down
+        let t = sel.worldPosition.z / gaze.z           // both negative → t > 0
+        let shiftX = t * gaze.x - sel.worldPosition.x
+        let shiftY = t * gaze.y - sel.worldPosition.y
+        guard abs(shiftX) > 1e-5 || abs(shiftY) > 1e-5 else { return }
+        for m in monitors {
+            m.worldPosition.x += shiftX
+            m.worldPosition.y += shiftY
+        }
+        onArrangementChanged?()
+    }
+
     /// Current world placement of every monitor, for serialization.
     func arrangementSnapshot() -> [(index: Int, position: SIMD3<Float>, scale: Float, roll: Float, curvature: Float)] {
         monitors.map { ($0.index, $0.worldPosition, $0.scale, $0.rollDegrees, $0.curvature) }
@@ -567,6 +599,7 @@ class Renderer: NSObject, MTKViewDelegate {
         // recenterTimeout so it never silently does nothing. Not part of the saved
         // arrangement.
         pendingRecenter = true
+        immediateRecenter = true   // 4J-3g: snap to the new POV next frame, then refine
         stabilityBuffer.removeAll()
         calibrationStartTime = CFAbsoluteTimeGetCurrent()
         recenterRequestedAt = CACurrentMediaTime()
@@ -670,6 +703,29 @@ class Renderer: NSObject, MTKViewDelegate {
         return simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
     }
 
+    /// POC 4J-3g — a ROLL-FREE (gravity-level) version of `q`: same forward
+    /// direction (so yaw + pitch are preserved), but the "up" is re-derived from
+    /// world-up so the horizon is never tilted about the line of sight. Removing
+    /// only the reference's Euler-yaw (`yawOnly`) left a residual ROLL in the render
+    /// frame whenever the head was turned sideways AND slightly pitched (the yaw/
+    /// pitch coupling of Euler extraction) — so recenter after a left/right turn
+    /// tilted the whole wall like a diamond. Reconstructing the orientation from
+    /// (forward, world-up) drops that roll entirely, making the wall gravity-level
+    /// regardless of heading. Falls back to `q` near straight-up/down (where the
+    /// forward is ~parallel to world-up and a level basis is undefined).
+    private static func rollFree(_ q: simd_quatf) -> simd_quatf {
+        let forward = q.act(SIMD3<Float>(0, 0, -1))
+        let worldUp = SIMD3<Float>(0, 1, 0)
+        let r = simd_cross(forward, worldUp)
+        let rlen = simd_length(r)
+        guard rlen > 1e-4 else { return q }
+        let right = r / rlen
+        let up = simd_cross(right, forward)          // unit: right ⟂ forward
+        // Columns map local +X→right, +Y→up, +Z→−forward, so local −Z→forward:
+        // same look direction, zero roll. right × up = −forward ⇒ proper rotation.
+        return simd_quatf(simd_float3x3(columns: (right, up, -forward)))
+    }
+
     // Largest pairwise axis-angle distance in the buffer, in radians.
     private func maxPairwiseAxisAngle(_ quats: [simd_quatf]) -> Float {
         var minAbsDot: Float = 1.0
@@ -726,6 +782,17 @@ class Renderer: NSObject, MTKViewDelegate {
                     stabilityBuffer.removeFirst()
                 }
 
+                // POC 4J-3g — instant snap: on a recenter press, re-anchor to the new
+                // point of view on the NEXT frame and slide the wall to the current
+                // gaze right away (a live virtual reference), THEN let the still-gate
+                // below refine to a stable reference. Provisional, so it uses the
+                // current (possibly still-moving) pose; the refine cleans it up.
+                if immediateRecenter {
+                    referenceQuaternion = predicted
+                    centerSelectedMonitorInFOV(predicted)
+                    immediateRecenter = false
+                }
+
                 let wantsCapture = (referenceQuaternion == nil) || pendingRecenter
                 if wantsCapture {
                     var stillEnough = false
@@ -749,35 +816,22 @@ class Renderer: NSObject, MTKViewDelegate {
                         let elapsed = CFAbsoluteTimeGetCurrent() - (calibrationStartTime ?? 0)
                         let label = isFirstCapture ? "Calibration complete" : "Recentered"
                         print(String(format: "%@ after %.1f s — reference captured", label, elapsed))
-                        if !isFirstCapture {
-                            // POC 4J-3c: rigid-group shift so the SELECTED monitor's
-                            // centre lands exactly where you're LOOKING — on the gaze
-                            // ray at the monitor's depth, not just at the world origin
-                            // (which is only dead-centre when the gaze is perfectly
-                            // level). Relative layout + depth preserved; the selection
-                            // border flashes so the anchor is obvious.
-                            if let sel = selectedMonitor {
-                                let ned2m = simd_quatf(ix: 0.5, iy: 0.5, iz: -0.5, r: 0.5)
-                                let headMetal = ned2m * predicted * ned2m.inverse
-                                let renderRot = headMetal * Self.yawOnly(headMetal).inverse
-                                let gaze = renderRot.act(SIMD3<Float>(0, 0, -1))
-                                // Intersect the gaze ray (from the eye at origin) with
-                                // the monitor's depth plane. Skip at extreme pitch
-                                // (near-parallel to the plane) to avoid blow-up.
-                                if abs(gaze.z) > 0.2 {
-                                    let t = sel.worldPosition.z / gaze.z   // both negative → t>0
-                                    let targetX = t * gaze.x, targetY = t * gaze.y
-                                    let shiftX = targetX - sel.worldPosition.x
-                                    let shiftY = targetY - sel.worldPosition.y
-                                    if shiftX != 0 || shiftY != 0 {
-                                        for m in monitors {
-                                            m.worldPosition.x += shiftX
-                                            m.worldPosition.y += shiftY
-                                        }
-                                        onArrangementChanged?()
-                                    }
-                                }
-                            }
+                        if isFirstCapture {
+                            // POC 4J-3g — the INITIAL run reuses the EXACT recenter flow
+                            // that works on ⌘⌥R (immediate snap + refine), instead of a
+                            // one-shot centre. Kicking a recenter now — AHRS stable, head
+                            // still, and crucially AFTER the saved arrangement was applied
+                            // at attach — makes the centering land LAST so it isn't
+                            // overwritten, and matches recenter's behaviour exactly.
+                            pendingRecenter = true
+                            immediateRecenter = true
+                            recenterRequestedAt = CACurrentMediaTime()
+                            stabilityBuffer.removeAll()
+                        } else {
+                            // POC 4J-3g — centre the SELECTED (main) monitor on the line of
+                            // sight (FOV centre); relative layout + depth preserved. Then
+                            // start the anchor border's fade-out (held solid while calibrating).
+                            centerSelectedMonitorInFOV(predicted)
                             selectionShownAt = CACurrentMediaTime()
                             showToast("Recentered")
                             poc4jLog("recenter", String(format: "captured after %.1fs (%@) — " +
@@ -801,7 +855,13 @@ class Renderer: NSObject, MTKViewDelegate {
                 // horizontal-axis tilt and the "whole wall pitched because I
                 // recentered while looking up" case. (Was: `head * ref.inverse`,
                 // which baked the reference's full pitch/roll into the world.)
-                let renderRot = headMetal * Self.yawOnly(refMetal).inverse
+                // POC 4J-3g — strip any residual ROLL so the wall is gravity-level
+                // no matter how far the head was turned at recenter (fixes the
+                // "recenter after a left/right yaw tilts the whole wall like a
+                // diamond" case). Heading removal (yawOnly) + roll removal (rollFree)
+                // together = a genuinely upright wall; pitch (look up/down) is
+                // preserved because the forward direction is unchanged.
+                let renderRot = Self.rollFree(headMetal * Self.yawOnly(refMetal).inverse)
                 headRotation = float4x4(renderRot)
 
                 switch billboardMode {
@@ -851,7 +911,12 @@ class Renderer: NSObject, MTKViewDelegate {
             }
         }
         lastDrawTime = now
-        let selectionAlpha: Float = moveModeActive ? 1.0
+        // POC 4J-3g — while a (re)calibration is in flight (initial calibration or a
+        // pending recenter waiting for a still moment), hold the anchor monitor's
+        // border SOLID as progress feedback; it fades out once the reference locks
+        // (selectionShownAt is stamped on capture). Move Mode also stays solid.
+        let calibrating = pendingRecenter || referenceQuaternion == nil
+        let selectionAlpha: Float = (moveModeActive || calibrating) ? 1.0
             : overlayAlpha(shownAt: selectionShownAt, hold: selectionHold,
                            fade: selectionFade, now: now)
         let identifyAlpha = overlayAlpha(shownAt: identifyShownAt, hold: identifyHold,
