@@ -22,6 +22,7 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var attached = false
     @Published private(set) var billboardFull = false
     @Published private(set) var restoreOnConnect = true
+    @Published private(set) var resolutionApplyMode: AppDelegate.ResolutionApplyMode = .fullRebuild
     @Published private(set) var launchAtLogin = false
     @Published private(set) var moveSensitivity: Float = 0.0016
     @Published private(set) var statusText = ""
@@ -55,6 +56,7 @@ final class SettingsModel: ObservableObject {
         attached = s.attached
         billboardFull = s.billboardFull
         restoreOnConnect = s.restoreOnConnect
+        resolutionApplyMode = s.resolutionApplyMode
         launchAtLogin = s.launchAtLogin
         moveSensitivity = s.moveSensitivity
         statusText = s.statusText
@@ -87,6 +89,12 @@ final class SettingsModel: ObservableObject {
     func setResolution(index: Int, width: Int, height: Int) {
         commands.setResolution(index: index, width: width, height: height)
         reload()
+    }
+    /// POC 4J-3f — how a resolution change applies while the glasses are live
+    /// (Live-B / Full-rebuild-A / on-reconnect). Compared on-device this session.
+    func setResolutionApplyMode(_ mode: AppDelegate.ResolutionApplyMode) {
+        app?.resolutionApplyMode = mode
+        resolutionApplyMode = mode
     }
     func setX(index: Int, _ x: Float) {
         let y = monitors.first { $0.index == index }?.y ?? 0

@@ -46,6 +46,24 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
     private var expectedWidth = 0
     private var expectedHeight = 0
 
+    // POC 4J-3f — the display id this stream was asked to capture, for a
+    // diagnostic that ties each renderer quad's texture back to its source
+    // display (a "panel N shows monitor M" report → is the wrong DISPLAY wired to
+    // the quad, or is the right display showing the wrong content?).
+    private(set) var targetDisplayID: CGDirectDisplayID = 0
+
+    // POC 4J-3f (B) — fired ONCE on the main queue when the first COMPLETE frame
+    // is decoded, so the "Adjusting resolution…" cover can lift exactly when the
+    // rebuilt monitor's content is actually on screen (not on a fixed timer).
+    // Guarded by `lock`: set on the main thread right after init (before the
+    // stream starts, so a frame can't beat it), read+cleared on the capture queue
+    // when the first frame lands.
+    private var _onFirstFrame: (() -> Void)?
+    var onFirstFrame: (() -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onFirstFrame }
+        set { lock.lock(); _onFirstFrame = newValue; lock.unlock() }
+    }
+
     init(device: MTLDevice) throws {
         self.device = device
         super.init()
@@ -92,6 +110,7 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
     /// for a mirror source, which is already high-res).
     func start(contentDisplayID: CGDirectDisplayID, captureScale: Int = 2, label: String = "?") async throws {
         self.label = label
+        self.targetDisplayID = contentDisplayID
         let content = try await SCShareableContent.excludingDesktopWindows(
             false,
             onScreenWindowsOnly: false
@@ -222,6 +241,9 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
                 poc4iLog("capture", "[\(label)] routing MISMATCH (FB17797423?) — first frame " +
                     "\(width)x\(height), expected \(expectedWidth)x\(expectedHeight)")
             }
+            // POC 4J-3f (B) — signal the first frame once so the wait cover can lift.
+            lock.lock(); let cb = _onFirstFrame; _onFirstFrame = nil; lock.unlock()
+            if let cb { DispatchQueue.main.async(execute: cb) }
         }
 
         // Heartbeat at roughly 1 Hz so the console shows liveness without

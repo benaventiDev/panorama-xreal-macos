@@ -182,7 +182,8 @@ final class AppCommands {
         renderer?.setMonitorScale(index: index, scale)
     }
 
-    /// Persist a monitor's resolution preset (applied on reconnect).
+    /// Set a monitor's resolution preset; applied per `resolutionApplyMode`
+    /// (POC 4J-3f: live-surgical / full-rebuild / on-reconnect).
     func setResolution(index: Int, width: Int, height: Int) {
         app?.setMonitorResolution(index: index, width: width, height: height)
     }

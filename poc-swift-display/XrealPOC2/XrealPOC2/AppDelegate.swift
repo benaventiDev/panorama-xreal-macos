@@ -658,6 +658,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             let capture = try ScreenCapture(device: renderer.device)
             m.capture = capture
+            // POC 4J-3f (B): if this monitor is the one being rebuilt behind the
+            // "Adjusting resolution…" cover, end the cover on its FIRST captured
+            // frame — i.e. exactly when the correct content is on screen, not on a
+            // fixed timer. Fires once, on the main queue.
+            if coverEndMonitorIndex == index {
+                capture.onFirstFrame = { [weak self] in
+                    guard let self else { return }
+                    guard self.coverEndMonitorIndex == index else { return }
+                    self.coverEndMonitorIndex = nil
+                    self.activeRenderer?.hideAdjustingResolution()
+                    poc4jLog("config", "monitor #\(index) first frame after resolution rebuild — ending wait cover")
+                }
+            }
             renderer.attachCapture(capture, toMonitorIndex: index)
             // start() is async (TCC checks, SCK enumeration). On failure the
             // renderer keeps the POC 4A test image for that monitor — the app
@@ -2488,9 +2501,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             let comp = self.compositorDisplay?.displayID ?? 0
             let mirrors = self.findGlassesCGDisplay().map { CGDisplayMirrorsDisplay($0.id) } ?? 0
-            let quads = self.activeRenderer?.monitors.map {
-                "#\($0.index) a=\(String(format: "%.2f", $0.aspect))" +
-                "\($0.aspect < 1 ? "P" : "L") cap=\($0.capture != nil ? "y" : "n")"
+            let quads = self.activeRenderer?.monitors.map { m -> String in
+                let a = String(format: "%.2f", m.aspect)
+                let orient = m.aspect < 1 ? "P" : "L"
+                return "#\(m.index) a=\(a)\(orient) capTgt=\(m.capture?.targetDisplayID ?? 0)"
             }.joined(separator: " ") ?? "?"
             let vd = self.contentMonitors.first { $0.index == index }?.virtualDisplay
             let vdDims = vd.map { "\(CGDisplayPixelsWide($0.displayID))x\(CGDisplayPixelsHigh($0.displayID))" } ?? "nil"
@@ -2749,6 +2763,65 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         set { UserDefaults.standard.set(newValue, forKey: restoreOnConnectKey) }
     }
 
+    // MARK: - POC 4J-3f live-resolution mode
+
+    /// How a resolution change is applied while the glasses are live. Two live
+    /// candidates (A/B) are being compared on-device; `.reconnect` keeps the
+    /// 4J-3e final behavior (persist + toast, apply at the next clean attach).
+    enum ResolutionApplyMode: String, CaseIterable {
+        /// (A) — DEFAULT, the working path. Full in-process teardown + reattach of
+        /// the whole mirror path: the automated equivalent of a quit/relaunch. This
+        /// is the ONLY approach that applies a new resolution correctly, because
+        /// recreating every display from scratch (clean-attach order) resets
+        /// ScreenCaptureKit's display→stream mapping — the surgical single-monitor
+        /// path trips FB17797423 (SCK cross-delivers another live display's content
+        /// into the rebuilt monitor's stream, pixel-confirmed 2026-07-10). Cost:
+        /// ~12–15 s, and the glasses show the native extended desktop (wallpaper)
+        /// during the gap (a ~1 s "Adjusting resolution…" cover flashes first; the
+        /// render window is down for the rest, so the churn can't be covered).
+        case fullRebuild
+        /// 4J-3e final: persist + toast, apply on the next clean cold attach.
+        case reconnect
+        /// (B) — BROKEN, kept only for comparison via the menu-bar selector. Keeps
+        /// the compositor + mirror + window alive and rebuilds ONLY the changed
+        /// monitor behind a black cover. Instruments as correct (geometry/topology)
+        /// but SCK cross-delivers the wrong display's content into the rebuilt
+        /// stream (FB17797423) — the panel shows another monitor, letterboxed.
+        case liveSurgical
+
+        var label: String {
+            switch self {
+            case .fullRebuild:  return "Full rebuild (A) — reconnect the whole mirror path"
+            case .reconnect:    return "On reconnect — save now, apply on replug/relaunch"
+            case .liveSurgical: return "Live (B) — one monitor [BROKEN: SCK cross-delivery]"
+            }
+        }
+    }
+
+    private let resolutionApplyModeKey = "resolutionApplyMode"
+    /// Resolution-apply strategy (Settings → Displays). Default = the live
+    /// surgical path (B); the wear-test compares it against full rebuild (A).
+    var resolutionApplyMode: ResolutionApplyMode {
+        // Default flipped to .fullRebuild (POC 4J-3f, 2026-07-10): mode B (surgical)
+        // is defeated by FB17797423 (SCK cross-delivers Monitor 3 into the rebuilt
+        // monitor's stream, pixel-confirmed) even after restarting all captures.
+        // This makes a fresh launch test the in-process full rebuild (A) — the
+        // decisive check of whether ANY in-process path clears SCK's stale mapping.
+        get { ResolutionApplyMode(rawValue: UserDefaults.standard.string(forKey: resolutionApplyModeKey) ?? "") ?? .fullRebuild }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: resolutionApplyModeKey)
+            poc4jLog("config", "resolutionApplyMode set → \(newValue.rawValue)")
+            refreshMenuState()
+        }
+    }
+
+    /// (B) The monitor index whose next capture first-frame should END the
+    /// "Adjusting resolution…" wait cover, or nil when no live-surgical rebuild is
+    /// masking behind it. Set in `setMonitorResolution`, wired into the fresh
+    /// capture by `startCapture(for:)`, cleared on the first frame (or when the
+    /// cover auto-fades).
+    var coverEndMonitorIndex: Int?
+
     private let firstRunKey = "firstRunComplete"
     /// Set once the onboarding flow finishes (or is skipped); gates the welcome
     /// window at launch. "Run setup again" (Settings) resets it.
@@ -2773,13 +2846,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Set a monitor's resolution preset. Persisted into the arrangement, then —
-    /// when the mirror path is live — applied via a FULL clean rebuild of the whole
-    /// mirror path (teardown + re-attach, the proven unplug/replug sequence). User
-    /// decision 2026-07-09: the earlier LIVE in-place recreate kept tripping the
-    /// 26.5 glasses-mirror hijack and could strand a flat/portrait wrong display; a
-    /// full rebuild takes a few seconds but can't leave a half-broken state and
-    /// always returns every monitor at its saved resolution/orientation/roll/curve.
-    /// Not attached → just persists; applies on the next attach.
+    /// when the mirror path is live and the monitor is an OWN virtual — applied per
+    /// `resolutionApplyMode` (POC 4J-3f, compared on-device this session):
+    /// `.liveSurgical` (B) rebuilds just this monitor behind a black cover;
+    /// `.fullRebuild` (A) tears down + reattaches the whole mirror path; `.reconnect`
+    /// persists + toasts and applies at the next clean attach. Not attached / a
+    /// mirror monitor → just persists; applies on the next attach / return-to-own.
     func setMonitorResolution(index: Int, width: Int, height: Int) {
         ensureArrangementCovers(count: index)
         var monitors = arrangement.monitors
@@ -2795,29 +2867,75 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             monitors: monitors, compositorOriginX: arrangement.compositorOriginX,
             compositorOriginY: arrangement.compositorOriginY)
         arrangementStore.save(arrangement)
-        // Apply LIVE by rebuilding ONLY this monitor's virtual (user decision
-        // 2026-07-09: surgical, not a full teardown/reattach). recreateOwnVirtual
-        // releases + recreates just this one content virtual through the normal
-        // attach machinery; the compositor, glasses mirror, render window, and the
-        // OTHER monitors stay up untouched. The one wrinkle — 26.5 briefly hijacks
-        // the glasses mirror onto the new virtual — is auto-corrected on the next
-        // reconfig event by reassertGlassesMirrorIfNeeded (near-instant). A mirror
-        // monitor has no virtual (applies if/when it returns to own); not attached
-        // → persists for the next attach.
-        // Apply on RECONNECT (replug/relaunch), not live. Every live path tried on
-        // 26.5 (in-place recreate, full rebuild) caused an unavoidable topology
-        // churn that read as "Monitor 1 went portrait/min-res" — yet the persisted
-        // data, render-quad aspect, glasses-mirror target, window frame and
-        // render-loop liveness ALL measured Monitor 1 as correct landscape after
-        // the change (wear-test 2026-07-09). Rather than keep masking a churn that
-        // instruments as already-correct, resolution now just persists + notifies,
-        // and the next clean attach applies it. A replug/relaunch is a clean cold
-        // attach with no churn, so the new resolution comes up right.
-        poc4jLog("config", "monitor #\(index) resolution set to \(width)×\(height) (applies on reconnect)")
-        if mirrorConfigured {
+
+        // POC 4J-3f: apply per the chosen mode. If the mirror path isn't live, or
+        // this monitor isn't an OWN virtual we can rebuild, there's nothing to do
+        // now — the new dims come up at the next clean attach (mirror monitor →
+        // when it returns to own; not attached → next connect).
+        let m = contentMonitors.first { $0.index == index }
+        guard mirrorConfigured, compositorDisplay != nil, let m, m.isOwn else {
+            poc4jLog("config", "monitor #\(index) resolution set to \(width)×\(height) — " +
+                "persisted (mirror path not live / not an own virtual; applies on attach)")
+            if mirrorConfigured {
+                activeRenderer?.showToast("\(width)×\(height) saved — reconnect glasses to apply")
+            }
+            refreshMenuState()
+            return
+        }
+
+        switch resolutionApplyMode {
+        case .reconnect:
+            // 4J-3e final: every live path tried on 26.5 churned the topology in a
+            // way that read as "Monitor 1 went portrait/min-res" even though every
+            // layer instrumented as correct. This mode keeps that safe fallback —
+            // persist + toast; the next clean cold attach applies it.
+            poc4jLog("config", "monitor #\(index) resolution → \(width)×\(height) (mode=reconnect — applies on replug/relaunch)")
             activeRenderer?.showToast("\(width)×\(height) saved — reconnect glasses to apply")
+        case .liveSurgical:
+            applyResolutionLiveSurgical(m, index: index, width: width, height: height)
+        case .fullRebuild:
+            applyResolutionFullRebuild(index: index, width: width, height: height)
         }
         refreshMenuState()
+    }
+
+    /// (B) Live-surgical resolution apply. Keep the compositor + glasses mirror +
+    /// render window ALIVE, raise the head-locked black "Adjusting resolution…"
+    /// cover to mask the topology churn, and rebuild ONLY this monitor's virtual
+    /// (recreateOwnVirtual — the same proven path orientation uses). The cover is
+    /// ended by the rebuilt monitor's FIRST captured frame (coverEndMonitorIndex,
+    /// consumed in startCapture) rather than a fixed timer, so it lifts exactly
+    /// when the correct content is on screen — and auto-fades on the renderer's
+    /// hold if that frame never lands. The 26.5 mirror-hijack flash is corrected on
+    /// the next reconfig event by reassertGlassesMirrorIfNeeded.
+    private func applyResolutionLiveSurgical(_ m: ContentMonitor, index: Int, width: Int, height: Int) {
+        poc4jLog("config", "monitor #\(index) resolution → \(width)×\(height) LIVE-SURGICAL (B) — " +
+            "black cover + recreate one virtual")
+        activeRenderer?.showAdjustingResolution()
+        coverEndMonitorIndex = index
+        recreateOwnVirtual(m, reason: "resolution → \(width)×\(height)", toast: nil)
+        // Two snapshots: +4 s (topology settled) and +9 s (well after the rebuilt
+        // capture goes live, so quad #1's capTgt reflects the STARTED stream, not a
+        // pre-start 0). The second is what proves which display feeds each panel.
+        logPostRecreateState(index: index, after: 4)
+        logPostRecreateState(index: index, after: 9)
+    }
+
+    /// (A) Full-rebuild resolution apply — the automated quit/relaunch. Flash the
+    /// "Adjusting resolution…" cover for ~1 s FIRST (while the glasses still mirror
+    /// the compositor), THEN tear the whole mirror path down and reattach from
+    /// scratch so every virtual comes up at its current persisted dims. During the
+    /// ~12–15 s rebuild the glasses fall back to the native extended desktop
+    /// (wallpaper) — the render window is gone, so the cover can't span the gap.
+    private func applyResolutionFullRebuild(index: Int, width: Int, height: Int) {
+        poc4jLog("config", "monitor #\(index) resolution → \(width)×\(height) FULL-REBUILD (A) — " +
+            "1 s cover then teardown+reattach")
+        activeRenderer?.showAdjustingResolution()
+        // Let the cover paint on the still-live mirror for ~1 s, then rebuild.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.rebuildMirrorArchitecture(reason: "resolution #\(index) → \(width)×\(height)")
+        }
+        logPostRecreateState(index: index, after: 15)
     }
 
     // MARK: - POC 4J-3b layout slots (Task 2)
@@ -2927,6 +3045,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var attached: Bool
         var billboardFull: Bool
         var restoreOnConnect: Bool
+        var resolutionApplyMode: ResolutionApplyMode
         var launchAtLogin: Bool
         var moveSensitivity: Float
         var statusText: String
@@ -2972,7 +3091,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return SettingsSnapshot(
             monitors: mons, maxMonitors: maxMonitors, attached: attached,
             billboardFull: r.map { !$0.isBillboardYawOnly } ?? false,
-            restoreOnConnect: restoreOnConnect, launchAtLogin: launchAtLogin,
+            restoreOnConnect: restoreOnConnect, resolutionApplyMode: resolutionApplyMode,
+            launchAtLogin: launchAtLogin,
             moveSensitivity: moveModeSensitivity,
             statusText: menuState.statusText,
             appVersion: "\(version) (\(build))",
@@ -3087,6 +3207,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // POC 4J-3a: reflect the detached state in the menu bar.
         refreshMenuState()
+    }
+
+    /// POC 4J-3f (A) — full-path rebuild: tear the whole mirror architecture down,
+    /// then re-enter the attach state machine so every virtual (compositor +
+    /// content) is recreated at its CURRENT persisted dims. The automated
+    /// equivalent of a quit/relaunch: rock-solid but ~12–15 s, and the glasses
+    /// show the native extended desktop (wallpaper) during the gap. The glasses
+    /// stay online (only the mirror is released), so a reconfig event isn't
+    /// guaranteed to re-enter attach — advanceTopologyGate kicks the state machine
+    /// once WindowServer has settled the released topology; each step re-arms the
+    /// gate + recheck from there. (Removed after the 4J-3e session; re-added for
+    /// the 4J-3f A/B comparison.)
+    private func rebuildMirrorArchitecture(reason: String) {
+        poc4iLog("teardown", "full rebuild begin — \(reason)")
+        teardownMirrorArchitecture(reason: "rebuild: \(reason)")
+        advanceTopologyGate(by: 0.8)
     }
 
     // MARK: - PACE-1 companion

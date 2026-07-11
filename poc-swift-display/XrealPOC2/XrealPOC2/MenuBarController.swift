@@ -190,6 +190,25 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        // POC 4J-3f — resolution-apply mode selector (menu-bar clicks fire
+        // reliably; the AR-hosted Settings picker wasn't switching it). Radio group
+        // reflecting the current mode.
+        let modeItem = NSMenuItem(title: "Resolution Apply Mode", action: nil, keyEquivalent: "")
+        let modeSub = NSMenu()
+        let currentMode = app?.resolutionApplyMode ?? .liveSurgical
+        for mode in AppDelegate.ResolutionApplyMode.allCases {
+            let item = NSMenuItem(title: mode.label,
+                                  action: #selector(setResolutionModeItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (mode == currentMode) ? .on : .off
+            modeSub.addItem(item)
+        }
+        modeItem.submenu = modeSub
+        menu.addItem(modeItem)
+
+        menu.addItem(.separator())
+
         // Layouts submenu (Immersed "Screen Configuration Slots").
         let layoutsItem = NSMenuItem(title: "Layouts", action: nil, keyEquivalent: "")
         let submenu = NSMenu()
@@ -248,6 +267,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         guard let index = sender.representedObject as? Int else { return }
         let portrait = app?.monitorIsPortrait(index: index) ?? false
         commands.setMonitorOrientation(index: index, portrait: !portrait)
+    }
+
+    @objc private func setResolutionModeItem(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = AppDelegate.ResolutionApplyMode(rawValue: raw) else { return }
+        app?.resolutionApplyMode = mode
     }
 
     @objc private func recenter() { commands.recenterWall() }
