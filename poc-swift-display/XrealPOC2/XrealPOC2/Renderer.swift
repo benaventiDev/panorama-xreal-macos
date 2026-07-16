@@ -31,6 +31,11 @@ final class VirtualMonitor {
     /// panel into a concave cylinder toward the eye along its LONG axis
     /// (landscape → horizontal, portrait → vertical). See draw() + the shader.
     var curvature: Float
+    /// BETA 5.2a — monotonic "last selected" stamp for overlap ordering. With no
+    /// depth buffer, draw order IS the layering: farther monitors draw first, and
+    /// among monitors at the SAME depth the most-recently-selected (highest tick)
+    /// draws last so it sits on top. Bumped by `selectMonitor`.
+    var lastSelectedTick: Int = 0
     /// The SCK capture feeding this monitor's texture. nil until the stream is
     /// wired (or after teardown); the renderer falls back to the test image.
     var capture: ScreenCapture?
@@ -77,6 +82,9 @@ class Renderer: NSObject, MTKViewDelegate {
     // nudge hotkeys and gets a highlight border.
     private(set) var monitors: [VirtualMonitor] = []
     private(set) var selectedIndex: Int = 1
+    /// BETA 5.2a — increments on every selection; stamped onto the selected monitor
+    /// so overlap ties (equal depth) resolve to "most recently selected on top".
+    private var selectionTick: Int = 0
 
     /// Invoked (main thread) after any PERSISTABLE change — a nudge, resize,
     /// depth change, or billboard toggle — so AppDelegate can save the
@@ -419,6 +427,9 @@ class Renderer: NSObject, MTKViewDelegate {
         }
         selectedIndex = index
         selectionShownAt = CACurrentMediaTime()   // flash-and-fade (Task 0.1)
+        // BETA 5.2a — bump this monitor to the top of the same-depth overlap order.
+        selectionTick += 1
+        monitors.first { $0.index == index }?.lastSelectedTick = selectionTick
         print("Selected monitor \(index)")
     }
 
@@ -575,23 +586,27 @@ class Renderer: NSObject, MTKViewDelegate {
     private func depthMeters(_ m: VirtualMonitor) -> Float { -m.worldPosition.z }
 
     /// Move `m` to an absolute distance (positive metres), clamped to the comfort
-    /// range. `keepApparentSize` → DOLLY along the eye-ray: world x/y and size scale
-    /// with the depth ratio, so the retinal image (angular size AND position) is
-    /// unchanged and only depth/parallax/vergence shifts. Otherwise raw depth (z
-    /// only): the monitor's angular size shrinks/grows. facePitch, curvature radius,
-    /// and the border all read worldPosition/scale, so both modes compose for free.
-    /// Returns the applied distance (post-clamp) or nil if the monitor is gone.
+    /// range. The whole position is DOLLIED along the eye-ray (world x/y AND z scale
+    /// by the depth ratio) so the monitor's centre keeps its DIRECTION in the view —
+    /// it stays where you see it and doesn't slide sideways, exactly like a centred
+    /// (x=y=0) monitor. For an off-centre monitor this is the only way to change depth
+    /// without a lateral slide (holding world x/y fixed instead makes it drift across
+    /// the view — wear-test 2026-07-16). `keepApparentSize` ALSO scales world size, so
+    /// the angular size is constant; otherwise size is left, so nearer = larger.
+    /// facePitch, curvature radius, and the border all read worldPosition/scale, so
+    /// both modes compose for free. Returns the applied distance (post-clamp).
     @discardableResult
     private func applyDepth(_ m: VirtualMonitor, meters: Float, keepApparentSize: Bool) -> Float {
         let target = max(minDepthMeters, min(maxDepthMeters, meters))
         let old = depthMeters(m)
-        if old > 1e-4, keepApparentSize {
-            let k = target / old
-            m.worldPosition.x *= k
-            m.worldPosition.y *= k
+        guard old > 1e-4 else { m.worldPosition.z = -target; return target }
+        let k = target / old
+        m.worldPosition.x *= k
+        m.worldPosition.y *= k
+        m.worldPosition.z = -target        // = old·k → x/y/z all scale by k: pure dolly
+        if keepApparentSize {
             m.scale = max(minQuadScale, min(maxQuadScale, m.scale * k))
         }
-        m.worldPosition.z = -target
         return target
     }
 
@@ -1021,10 +1036,21 @@ class Renderer: NSObject, MTKViewDelegate {
         let adjustingAlpha = overlayAlpha(shownAt: adjustingShownAt, hold: adjustingHold,
                                           fade: adjustingFade, now: now)
 
+        // BETA 5.2a — no depth buffer, so paint order = occlusion. Draw farther
+        // monitors first (more-negative z), so a closer one covers a farther one.
+        // Ties (equal depth): lower lastSelectedTick first, so the most-recently
+        // selected monitor draws last and sits on top of overlapping peers.
+        let drawOrder = monitors.sorted { a, b in
+            if a.worldPosition.z != b.worldPosition.z {
+                return a.worldPosition.z < b.worldPosition.z
+            }
+            return a.lastSelectedTick < b.lastSelectedTick
+        }
+
         for eye in eyes {
             encoder.setViewport(eye.viewport)
             let vp = projection * eye.view
-            for m in monitors {
+            for m in drawOrder {
                 let widthM = baseMonitorHeight * m.aspect * m.scale
                 let heightM = baseMonitorHeight * m.scale
                 // POC 4J-3c: in yaw-only mode, additionally pitch each panel to face

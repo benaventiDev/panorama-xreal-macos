@@ -95,6 +95,29 @@ one-time Settings toggle-off re-saves `false`.
 
 ---
 
+## Post-merge wear-test fixes (2026-07-16, on main)
+
+Found while wearing the glasses after the merge:
+
+1. **Default flipped to pure depth** — see the verdict above (keep-apparent read
+   backwards in stereo).
+2. **Occlusion / overlap ordering.** The renderer has NO depth buffer, so paint
+   order = layering; with variable distance, a farther monitor drawn later wrongly
+   covered a nearer one. Fix: draw back-to-front (sort by z ascending) so a CLOSER
+   monitor covers a farther one; ties (equal depth) break by a `lastSelectedTick`
+   stamp so the most-recently-selected monitor sits on top of overlapping peers
+   (select the other → it comes to front). `VirtualMonitor.lastSelectedTick` +
+   `Renderer.selectionTick`, bumped in `selectMonitor`; `drawOrder` sort in `draw`.
+   User: "the overlap is fixed."
+3. **Off-centre monitors slid sideways on distance change.** A monitor with x≠0 (to
+   the side) drifted left/right as its depth changed. Root cause: geometry — for an
+   off-centre monitor you can't hold BOTH its world x/y AND its view position fixed
+   while depth changes. Fix: `applyDepth` now DOLLIES the whole position (world x/y
+   AND z scale by the depth ratio) in BOTH modes, so the monitor keeps its DIRECTION
+   in the view (stays where you see it, like the centred monitor 1) and only its
+   distance changes; keep-apparent additionally scales size. Its stored Position X/Y
+   therefore scales with distance by design. User: "it works awesome."
+
 ## Composition (verified by construction; wear-test pending)
 
 - **Curve:** bulge = `curveGain·curvature·contentExtent`, and `contentExtent ∝
