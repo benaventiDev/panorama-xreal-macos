@@ -44,6 +44,9 @@ enum HotkeyAction {
     case selectMonitor(Int)            // ⌘⌥1/2/3
     case nudge(dx: Int, dy: Int, coarse: Bool) // ⌘⌥arrows (+⇧ = coarse)
     case rotate(dir: Int, coarse: Bool)        // ⌘⌥[ / ⌘⌥] (+⇧ = coarse) — fine roll
+    // BETA 5.2a — per-monitor DISTANCE: ⌘⌥, = closer, ⌘⌥. = farther. ⇧ = pure
+    // depth (let it shrink) instead of the default keep-apparent-size dolly.
+    case changeDepth(farther: Bool, pure: Bool) // ⌘⌥, / ⌘⌥. (+⇧ = pure depth)
 }
 
 /// POC 4J-3a — while Move Mode is active the tap swallows PLAIN (unmodified)
@@ -54,6 +57,7 @@ enum MoveModeKey {
     case nudge(dx: Int, dy: Int)   // arrows
     case selectMonitor(Int)        // 1/2/3
     case resize(up: Bool)          // = / -
+    case depth(farther: Bool)      // BETA 5.2a — ⇧= (+) farther / ⇧- (−) closer
     case exit                      // Esc
 }
 
@@ -104,6 +108,9 @@ final class EventTapController {
     var moveDeltaHandler: ((Double, Double) -> Void)?
     /// Captured scroll-wheel delta while Move Mode is active (vertical axis).
     var scrollHandler: ((Double) -> Void)?
+    /// BETA 5.2a — captured Shift+scroll delta while Move Mode is active: drives
+    /// per-monitor distance (plain scroll stays resize via `scrollHandler`).
+    var depthScrollHandler: ((Double) -> Void)?
     /// A plain-key move-mode control fired (arrows / 1-2-3 / =/- / Esc).
     var moveModeKeyHandler: ((MoveModeKey) -> Void)?
 
@@ -207,7 +214,12 @@ final class EventTapController {
         case .scrollWheel:
             if moveModeActive {
                 let d = event.getDoubleValueField(.scrollWheelEventDeltaAxis1)
-                scrollHandler?(d)
+                // BETA 5.2a — Shift+scroll changes DISTANCE; plain scroll resizes.
+                if event.flags.contains(.maskShift) {
+                    depthScrollHandler?(d)
+                } else {
+                    scrollHandler?(d)
+                }
                 return nil
             }
             return Unmanaged.passUnretained(event)
@@ -227,6 +239,7 @@ final class EventTapController {
               !flags.contains(.maskControl) else {
             return false
         }
+        let shift = flags.contains(.maskShift)
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let key: MoveModeKey
         switch keyCode {
@@ -237,8 +250,10 @@ final class EventTapController {
         case 18:  key = .selectMonitor(1)
         case 19:  key = .selectMonitor(2)
         case 20:  key = .selectMonitor(3)
-        case 24:  key = .resize(up: true)      // =
-        case 27:  key = .resize(up: false)     // -
+        // BETA 5.2a — ⇧ overloads the resize keys to DISTANCE: "+" (⇧=) farther,
+        // "−" (⇧-) closer; plain = / − still resize.
+        case 24:  key = shift ? .depth(farther: true)  : .resize(up: true)   // = / +
+        case 27:  key = shift ? .depth(farther: false) : .resize(up: false)  // - / −
         case 53:  key = .exit                  // Esc
         default:  return false
         }
@@ -321,6 +336,10 @@ final class EventTapController {
         // [ / ] stay the AR-focused debug IPD keys — these are the ⌘⌥ globals.
         case 33: action = .rotate(dir: -1, coarse: shift)       // [ — roll left
         case 30: action = .rotate(dir: 1, coarse: shift)        // ] — roll right
+        // Distance (BETA 5.2a): , = closer, . = farther. Shift = pure depth (shrink)
+        // rather than the default keep-apparent-size dolly — so ⌘⌥⇧,/. stay ours.
+        case 43: action = .changeDepth(farther: false, pure: shift) // , — closer
+        case 47: action = .changeDepth(farther: true, pure: shift)  // . — farther
         // Everything else rejects Shift so ⌘⌥⇧<key> passes through.
         case 24 where !shift: action = .scaleUp         // =
         case 27 where !shift: action = .scaleDown       // -

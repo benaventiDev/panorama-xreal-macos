@@ -196,8 +196,10 @@ class GameViewController: NSViewController, MTKViewDelegate {
         case 124: commands.nudge(dx: 1, dy: 0, coarse: false);  return nil  // →
         case 125: commands.nudge(dx: 0, dy: -1, coarse: false); return nil  // ↓
         case 126: commands.nudge(dx: 0, dy: 1, coarse: false);  return nil  // ↑
-        case 43: commands.nudgeDepth(-1); return nil  // , — farther (debug depth)
-        case 47: commands.nudgeDepth(1);  return nil  // . — closer (debug depth)
+        // BETA 5.2a — distance: , = closer, . = farther (⇧ = pure depth / shrink).
+        // Matches the ⌘⌥,/. globals so the direction is consistent everywhere.
+        case 43: commands.changeDepth(farther: false, pure: event.modifierFlags.contains(.shift)); return nil  // ,
+        case 47: commands.changeDepth(farther: true,  pure: event.modifierFlags.contains(.shift)); return nil  // .
         case 24: commands.resize(up: true);  return nil  // = — scale up
         case 27: commands.resize(up: false); return nil  // - — scale down
         case 18: commands.selectMonitor(1); return nil  // 1

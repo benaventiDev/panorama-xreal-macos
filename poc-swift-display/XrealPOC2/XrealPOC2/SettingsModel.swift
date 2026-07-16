@@ -25,6 +25,9 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var resolutionApplyMode: AppDelegate.ResolutionApplyMode = .fullRebuild
     @Published private(set) var launchAtLogin = false
     @Published private(set) var moveSensitivity: Float = 0.0016
+    // BETA 5.2a — global apparent-size mode for the distance control (default off:
+    // natural pure depth — closer bigger, farther smaller).
+    @Published private(set) var distanceKeepsApparentSize = false
     @Published private(set) var statusText = ""
     @Published private(set) var appVersion = ""
     @Published private(set) var logPath = ""
@@ -59,6 +62,7 @@ final class SettingsModel: ObservableObject {
         resolutionApplyMode = s.resolutionApplyMode
         launchAtLogin = s.launchAtLogin
         moveSensitivity = s.moveSensitivity
+        distanceKeepsApparentSize = s.distanceKeepsApparentSize
         statusText = s.statusText
         appVersion = s.appVersion
         logPath = s.logPath
@@ -108,6 +112,19 @@ final class SettingsModel: ObservableObject {
     }
     func setScale(index: Int, _ scale: Float) {
         commands.setScale(index: index, scale)
+        reload()
+    }
+    // BETA 5.2a — per-monitor distance + the global apparent-size mode.
+    func setDepth(index: Int, meters: Float) {
+        commands.setMonitorDepth(index: index, meters: meters)
+        reload()
+    }
+    func resetDepth(index: Int) {
+        commands.resetMonitorDepth(index: index)
+        reload()
+    }
+    func setDistanceKeepsApparentSize(_ on: Bool) {
+        commands.setDistanceKeepsApparentSize(on)
         reload()
     }
     func setSource(index: Int, _ source: MonitorSource) {

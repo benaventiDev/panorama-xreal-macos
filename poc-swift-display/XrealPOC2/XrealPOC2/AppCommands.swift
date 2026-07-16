@@ -33,7 +33,10 @@ final class AppCommands {
     // Tunables that used to be scattered across two key handlers.
     private let fineNudgeMeters: Float = 0.05
     private let coarseNudgeMeters: Float = 0.25
-    private let depthNudgeMeters: Float = 0.10   // debug-only (,/.)
+    // BETA 5.2a — per-monitor DISTANCE steps. `depthStepMeters` is one ⌘⌥,/. (or
+    // Move-Mode ⇧=/-) press; `depthScrollGain` converts a Shift+scroll tick to metres.
+    private let depthStepMeters: Float = 0.15
+    private let depthScrollGain: Float = 0.05
     private let scaleUpFactor: Float = 1.1
     private let scaleDownFactor: Float = 0.9
     private let ipdStepMeters: Float = 0.001      // debug-only ([/])
@@ -63,9 +66,28 @@ final class AppCommands {
         renderer?.nudgeSelected(by: SIMD3(Float(dx) * step, Float(dy) * step, 0))
     }
 
-    /// Debug-only depth nudge (,/.): +1 farther, −1 closer.
-    func nudgeDepth(_ dir: Int) {
-        renderer?.nudgeSelected(by: SIMD3(0, 0, Float(dir) * depthNudgeMeters))
+    // MARK: - BETA 5.2a per-monitor distance (depth)
+
+    /// Whether THIS distance change should keep apparent size: the global default
+    /// (`distanceKeepsApparentSize`) flipped by the per-press pure-depth modifier.
+    private func keepApparent(pure: Bool) -> Bool {
+        (renderer?.distanceKeepsApparentSize ?? false) != pure
+    }
+
+    /// Discrete distance change of the selected monitor (⌘⌥, closer / ⌘⌥. farther,
+    /// and the in-app , / . keys). `pure` (⇧) = raw depth (shrink) vs the default
+    /// keep-apparent-size dolly.
+    func changeDepth(farther: Bool, pure: Bool) {
+        let step = (farther ? 1 : -1) * depthStepMeters
+        renderer?.changeSelectedDepth(byMeters: step, keepApparentSize: keepApparent(pure: pure))
+    }
+
+    /// Continuous distance change (Move Mode Shift+scroll). Positive scroll = farther.
+    /// Uses the global apparent-size mode (no per-tick modifier); silent like resize.
+    func changeDepthContinuous(_ scrollDelta: Double) {
+        let clamped = max(-3.0, min(3.0, scrollDelta))
+        renderer?.changeSelectedDepthContinuous(byMeters: Float(clamped) * depthScrollGain,
+                                                keepApparentSize: keepApparent(pure: false))
     }
 
     func resize(up: Bool) {
@@ -180,6 +202,19 @@ final class AppCommands {
     /// Set a monitor's absolute scale (Settings size stepper).
     func setScale(index: Int, _ scale: Float) {
         renderer?.setMonitorScale(index: index, scale)
+    }
+
+    /// BETA 5.2a — Settings: set a monitor's ABSOLUTE distance (metres) / reset to
+    /// the reference depth. Both use the global apparent-size mode.
+    func setMonitorDepth(index: Int, meters: Float) {
+        renderer?.setMonitorDepth(index: index, meters: meters, keepApparentSize: keepApparent(pure: false))
+    }
+    func resetMonitorDepth(index: Int) {
+        renderer?.resetMonitorDepth(index: index, keepApparentSize: keepApparent(pure: false))
+    }
+    /// BETA 5.2a — Settings: the global "keep apparent size when changing distance".
+    func setDistanceKeepsApparentSize(_ on: Bool) {
+        renderer?.setDistanceKeepsApparentSize(on)
     }
 
     /// Set a monitor's resolution preset; applied per `resolutionApplyMode`

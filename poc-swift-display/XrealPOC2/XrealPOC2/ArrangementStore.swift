@@ -84,14 +84,24 @@ struct Arrangement: Codable {
     // save where it landed.
     var compositorOriginX: Int? = nil
     var compositorOriginY: Int? = nil
+    // BETA 5.2a: the GLOBAL apparent-size mode for the per-monitor distance control.
+    // true → a distance change dollies along the eye-ray (world x/y + size scale with
+    // depth, so angular size is preserved); false (the wear-test default) → raw depth
+    // (natural: closer = bigger, farther = smaller). nil (a pre-v6 file) → false. The
+    // per-monitor DISTANCE itself is
+    // just `MonitorConfig.z` (already persisted since v1), so no new per-monitor field
+    // is needed — this only records the whole-wall behaviour choice.
+    var distanceKeepsApparentSize: Bool? = nil
 
     // v1: world-side layout only. v2 (4J-2b): adds the macOS desktop origins so
     // the System Settings → Displays arrangement is remembered too. v3 (4J-3c):
     // adds the per-monitor mirror source fingerprint. v4 (4J-3d): adds per-monitor
     // roll (degrees) + portrait orientation. v5 (4J-3e): adds per-monitor
-    // curvature. Decoding is tolerant — an older file simply has the newer fields
-    // absent (→ nil → park / own / no-tilt / landscape / flat).
-    static let currentVersion = 5
+    // curvature. v6 (BETA 5.2a): adds the global distanceKeepsApparentSize flag
+    // (per-monitor distance rides the existing z). Decoding is tolerant — an older
+    // file simply has the newer fields absent (→ nil → park / own / no-tilt /
+    // landscape / flat / keep-apparent).
+    static let currentVersion = 6
 }
 
 final class ArrangementStore {
