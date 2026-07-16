@@ -85,9 +85,10 @@ struct Arrangement: Codable {
     var compositorOriginX: Int? = nil
     var compositorOriginY: Int? = nil
     // BETA 5.2a: the GLOBAL apparent-size mode for the per-monitor distance control.
-    // true (default) → a distance change dollies along the eye-ray (world x/y + size
-    // scale with depth, so angular size is preserved); false → raw depth (the monitor
-    // shrinks/grows). nil (a pre-v6 file) → true. The per-monitor DISTANCE itself is
+    // true → a distance change dollies along the eye-ray (world x/y + size scale with
+    // depth, so angular size is preserved); false (the wear-test default) → raw depth
+    // (natural: closer = bigger, farther = smaller). nil (a pre-v6 file) → false. The
+    // per-monitor DISTANCE itself is
     // just `MonitorConfig.z` (already persisted since v1), so no new per-monitor field
     // is needed — this only records the whole-wall behaviour choice.
     var distanceKeepsApparentSize: Bool? = nil

@@ -71,7 +71,7 @@ final class AppCommands {
     /// Whether THIS distance change should keep apparent size: the global default
     /// (`distanceKeepsApparentSize`) flipped by the per-press pure-depth modifier.
     private func keepApparent(pure: Bool) -> Bool {
-        (renderer?.distanceKeepsApparentSize ?? true) != pure
+        (renderer?.distanceKeepsApparentSize ?? false) != pure
     }
 
     /// Discrete distance change of the selected monitor (⌘⌥, closer / ⌘⌥. farther,

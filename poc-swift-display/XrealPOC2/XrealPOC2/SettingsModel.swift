@@ -25,8 +25,9 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var resolutionApplyMode: AppDelegate.ResolutionApplyMode = .fullRebuild
     @Published private(set) var launchAtLogin = false
     @Published private(set) var moveSensitivity: Float = 0.0016
-    // BETA 5.2a — global apparent-size mode for the distance control.
-    @Published private(set) var distanceKeepsApparentSize = true
+    // BETA 5.2a — global apparent-size mode for the distance control (default off:
+    // natural pure depth — closer bigger, farther smaller).
+    @Published private(set) var distanceKeepsApparentSize = false
     @Published private(set) var statusText = ""
     @Published private(set) var appVersion = ""
     @Published private(set) var logPath = ""

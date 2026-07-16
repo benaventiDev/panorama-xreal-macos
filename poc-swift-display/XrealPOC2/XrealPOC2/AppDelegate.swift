@@ -716,7 +716,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return Arrangement(version: Arrangement.currentVersion, monitorCount: count,
                            billboardYawOnly: true, monitors: monitors,
-                           distanceKeepsApparentSize: true)
+                           distanceKeepsApparentSize: false)
     }
 
     /// Reconcile a loaded arrangement (possibly nil, or with a different count)
@@ -758,8 +758,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         renderer.setMonitors(specs)
         renderer.billboardMode = arrangement.billboardYawOnly ? .yawOnly : .full
-        // BETA 5.2a: restore the global apparent-size mode (pre-v6 file → keep-apparent).
-        renderer.distanceKeepsApparentSize = arrangement.distanceKeepsApparentSize ?? true
+        // BETA 5.2a: restore the global apparent-size mode (pre-v6 file / unset →
+        // natural pure depth, the wear-test default).
+        renderer.distanceKeepsApparentSize = arrangement.distanceKeepsApparentSize ?? false
         renderer.selectMonitor(1)
         renderer.onArrangementChanged = { [weak self] in self?.scheduleArrangementSave() }
         rendererConfigured = true
@@ -3123,7 +3124,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             layouts: layoutList,
             mirrorSources: availableMirrorSources(),
             distanceKeepsApparentSize: r?.distanceKeepsApparentSize
-                ?? arrangement?.distanceKeepsApparentSize ?? true)
+                ?? arrangement?.distanceKeepsApparentSize ?? false)
     }
 
     /// Re-assert the render window's frame from the compositor's CURRENT

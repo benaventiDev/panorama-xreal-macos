@@ -77,12 +77,21 @@ Step sizes: `depthStepMeters = 0.15` (one key press), `depthScrollGain = 0.05` m
 continuous scroll is silent (the receding panel is its own feedback), matching the
 existing silent Move-Mode move/resize.
 
-### Apparent-size DEFAULT — pending wear-test verdict
+### Apparent-size DEFAULT — wear-test VERDICT (2026-07-16)
 
-Shipped default = **keep apparent size (true)**, per the spec's recommendation.
-The user's wear-test decides the final default; flipping it is a one-liner
-(`Renderer.distanceKeepsApparentSize` init, or just the Settings toggle, which
-persists). **User verdict: _pending wear-test_.**
+**Default = PURE DEPTH (`distanceKeepsApparentSize = false`).** Keep-apparent
+(constant angular size) reads **backwards** in the stereo HMD: the depth cue
+changes while angular size stays fixed, so size-distance invariance (Emmert's law)
+makes a monitor moved *closer* look *smaller* and *farther* look *bigger* — the
+opposite of the real-world expectation. User verbatim: *"if a monitor is closer to
+you, it's normal it becomes bigger… but what it does now is if it gets closer it
+becomes smaller."* The depth effect itself (vergence/focus) was confirmed working.
+So the spec's "keep apparent size = farther without shrinking" premise was wrong for
+a true 3D display. **Pure depth is now the default** (closer = bigger, farther =
+smaller); keep-apparent remains as the opt-in Settings toggle / ⇧ per-press modifier.
+Flipped in `Renderer.distanceKeepsApparentSize` init + the `?? false` fallbacks +
+`defaultArrangement`. Note: a v6 file that saved `true` restores keep-apparent; a
+one-time Settings toggle-off re-saves `false`.
 
 ---
 

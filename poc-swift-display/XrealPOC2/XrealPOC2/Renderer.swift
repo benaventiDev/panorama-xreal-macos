@@ -109,8 +109,11 @@ class Renderer: NSObject, MTKViewDelegate {
     /// position are preserved ("farther without shrinking"). When false, only z
     /// moves (raw depth — the monitor shrinks/grows). Global, like billboardMode;
     /// persisted in the arrangement (schema v6). The pure-depth hotkey modifier
-    /// (⇧) flips this per-press. Field-default pending the wear-test verdict.
-    var distanceKeepsApparentSize: Bool = true
+    /// (⇧) flips this per-press. Wear-test verdict (2026-07-16): keep-apparent
+    /// reads BACKWARDS in stereo (constant angular size + changing depth cue ⇒
+    /// closer looks smaller — size-distance/Emmert). Natural pure depth (closer =
+    /// bigger, farther = smaller) is the DEFAULT; keep-apparent is the opt-in.
+    var distanceKeepsApparentSize: Bool = false
     /// POC 4J-3d — clamp for the cosmetic fine roll (Feature A). Beyond this a
     /// tilt stops reading as an intentional adjustment; the 90° case is the
     /// separate display-level portrait orientation (Feature B), not roll.
