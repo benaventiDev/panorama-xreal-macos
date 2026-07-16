@@ -2621,7 +2621,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// compositing (the glasses still need the virtuals rendered). Idempotent.
     private func acquireDisplaySleepAssertion(reason: String) {
         guard !pmAssertionHeld else { return }
-        let name = "XrealPOC2 — glasses active, no real display" as CFString
+        let name = "Panorama — glasses active, no real display" as CFString
         let rc = IOPMAssertionCreateWithName(
             kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
             IOPMAssertionLevel(kIOPMAssertionLevelOn), name, &pmAssertionID)
@@ -2692,7 +2692,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             settingsModel = model
             let hosting = NSHostingController(rootView: SettingsView(model: model))
             let window = NSWindow(contentViewController: hosting)
-            window.title = "XrealPOC2 Settings"
+            window.title = "Panorama Settings"
             window.styleMask = [.titled, .closable, .miniaturizable]
             window.isReleasedWhenClosed = false
             window.setContentSize(NSSize(width: 560, height: 520))

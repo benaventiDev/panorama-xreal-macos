@@ -92,7 +92,7 @@ struct FirstRunView: View {
 
     private var welcome: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Welcome to XrealPOC2").font(.largeTitle).bold()
+            Text("Welcome to Panorama").font(.largeTitle).bold()
             Text("A few quick steps to get your virtual monitors floating in front of you. This runs once — everything else lives in the menu-bar icon.")
                 .foregroundStyle(.secondary)
             Label("Menu-bar agent — no Dock icon.", systemImage: "eyeglasses")
