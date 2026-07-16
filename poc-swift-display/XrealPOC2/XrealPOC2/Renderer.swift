@@ -95,6 +95,22 @@ class Renderer: NSObject, MTKViewDelegate {
     private let minQuadZ: Float = -0.3            // closest allowed (negative = in front)
     private let minQuadScale: Float = 0.25
     private let maxQuadScale: Float = 10.0
+    // BETA 5.2a — per-monitor DISTANCE (depth). The depth IS worldPosition.z (kept
+    // negative = in front); this exposes it as a real control. `referenceDepth` is
+    // the design "comfortable" wall depth (matches AppDelegate.wallDepth = −2 m) —
+    // the 1.0× reference the UI/toasts express distance against. Range is 0.5×…3×
+    // that (1.0–6.0 m); 1.0 m is a comfort near-limit (fixed-focus optics strain
+    // closer than ~2 m — POC 2/3), still well clear of the minQuadZ backstop.
+    let referenceDepthMeters: Float = 2.0
+    private let minDepthMeters: Float = 1.0
+    private let maxDepthMeters: Float = 6.0
+    /// BETA 5.2a — when true (the default), a distance change DOLLIES the monitor
+    /// along its eye-ray: world x/y AND size scale with depth so angular size AND
+    /// position are preserved ("farther without shrinking"). When false, only z
+    /// moves (raw depth — the monitor shrinks/grows). Global, like billboardMode;
+    /// persisted in the arrangement (schema v6). The pure-depth hotkey modifier
+    /// (⇧) flips this per-press. Field-default pending the wear-test verdict.
+    var distanceKeepsApparentSize: Bool = true
     /// POC 4J-3d — clamp for the cosmetic fine roll (Feature A). Beyond this a
     /// tilt stops reading as an intentional adjustment; the 90° case is the
     /// separate display-level portrait orientation (Feature B), not roll.
@@ -547,6 +563,80 @@ class Renderer: NSObject, MTKViewDelegate {
     func scaleSelected(by multiplier: Float) {
         guard let m = selectedMonitor else { return }
         m.scale = max(minQuadScale, min(maxQuadScale, m.scale * multiplier))
+        onArrangementChanged?()
+    }
+
+    // MARK: - BETA 5.2a per-monitor distance (depth)
+
+    /// A monitor's current distance from the eye, in positive metres (= −z).
+    private func depthMeters(_ m: VirtualMonitor) -> Float { -m.worldPosition.z }
+
+    /// Move `m` to an absolute distance (positive metres), clamped to the comfort
+    /// range. `keepApparentSize` → DOLLY along the eye-ray: world x/y and size scale
+    /// with the depth ratio, so the retinal image (angular size AND position) is
+    /// unchanged and only depth/parallax/vergence shifts. Otherwise raw depth (z
+    /// only): the monitor's angular size shrinks/grows. facePitch, curvature radius,
+    /// and the border all read worldPosition/scale, so both modes compose for free.
+    /// Returns the applied distance (post-clamp) or nil if the monitor is gone.
+    @discardableResult
+    private func applyDepth(_ m: VirtualMonitor, meters: Float, keepApparentSize: Bool) -> Float {
+        let target = max(minDepthMeters, min(maxDepthMeters, meters))
+        let old = depthMeters(m)
+        if old > 1e-4, keepApparentSize {
+            let k = target / old
+            m.worldPosition.x *= k
+            m.worldPosition.y *= k
+            m.scale = max(minQuadScale, min(maxQuadScale, m.scale * k))
+        }
+        m.worldPosition.z = -target
+        return target
+    }
+
+    /// Format + flash the distance toast, and log. Central so every distance path
+    /// (hotkey, Settings, reset) reports identically. `pure` marks a shrink change.
+    private func announceDepth(index: Int, meters: Float, pure: Bool) {
+        let factor = meters / referenceDepthMeters
+        showToast(String(format: "Monitor %d — %.1f× distance", index, factor))
+        print(String(format: "Monitor %d distance: %.2f m (%.2f×)%@",
+                     index, meters, factor, pure ? " [pure depth]" : ""))
+    }
+
+    /// Nudge the SELECTED monitor's distance by ±`stepMeters` (+ = farther). Discrete
+    /// (hotkey / Move-Mode +/−); toasts. `keepApparentSize` already resolved by the
+    /// caller (global default XOR the pure-depth modifier).
+    func changeSelectedDepth(byMeters stepMeters: Float, keepApparentSize: Bool) {
+        guard let m = selectedMonitor else { return }
+        let applied = applyDepth(m, meters: depthMeters(m) + stepMeters, keepApparentSize: keepApparentSize)
+        announceDepth(index: m.index, meters: applied, pure: !keepApparentSize)
+        onArrangementChanged?()
+    }
+
+    /// Continuous (Move-Mode Shift+scroll) distance change of the selected monitor.
+    /// Silent counterpart of `changeSelectedDepth` — the receding panel is its own
+    /// feedback, and the debounced save collapses the burst (cf. `scaleSelected`).
+    func changeSelectedDepthContinuous(byMeters stepMeters: Float, keepApparentSize: Bool) {
+        guard let m = selectedMonitor else { return }
+        _ = applyDepth(m, meters: depthMeters(m) + stepMeters, keepApparentSize: keepApparentSize)
+        onArrangementChanged?()
+    }
+
+    /// Settings — set a monitor's ABSOLUTE distance (metres). Toasts + persists.
+    func setMonitorDepth(index: Int, meters: Float, keepApparentSize: Bool) {
+        guard let m = monitors.first(where: { $0.index == index }) else { return }
+        let applied = applyDepth(m, meters: meters, keepApparentSize: keepApparentSize)
+        announceDepth(index: index, meters: applied, pure: !keepApparentSize)
+        onArrangementChanged?()
+    }
+
+    /// Settings reset-to-default — return a monitor to the reference (1.0×) depth.
+    func resetMonitorDepth(index: Int, keepApparentSize: Bool) {
+        setMonitorDepth(index: index, meters: referenceDepthMeters, keepApparentSize: keepApparentSize)
+    }
+
+    /// Global apparent-size-mode toggle (Settings). Persists via the arrangement.
+    func setDistanceKeepsApparentSize(_ on: Bool) {
+        distanceKeepsApparentSize = on
+        print("Distance mode: \(on ? "keep apparent size (dolly)" : "raw depth (shrink)")")
         onArrangementChanged?()
     }
 

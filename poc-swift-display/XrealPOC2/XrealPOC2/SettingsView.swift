@@ -39,8 +39,21 @@ struct SettingsView: View {
 private struct DisplaysTab: View {
     @ObservedObject var model: SettingsModel
 
+    /// The 1.0× reference wall depth (matches Renderer.referenceDepthMeters).
+    static let referenceDepth: Float = 2.0
+
     var body: some View {
         Form {
+            // BETA 5.2a — global apparent-size mode for the per-monitor distance
+            // control. On (default): pushing a monitor farther keeps its apparent
+            // size (it just gains depth). Off: farther shrinks it (raw depth).
+            Section("Distance") {
+                Toggle("Keep apparent size when changing distance", isOn: Binding(
+                    get: { model.distanceKeepsApparentSize },
+                    set: { model.setDistanceKeepsApparentSize($0) }))
+                Text("On: farther/closer changes depth + parallax but not apparent size. Off: farther shrinks, closer grows (raw depth). ⌘⌥, = closer, ⌘⌥. = farther (⇧ = shrink).")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if !model.attached {
                 Section {
                     Label("Glasses not connected — changes apply once connected.",
@@ -109,6 +122,24 @@ private struct DisplaysTab: View {
                             in: 0.25...10, step: 0.1) {
                             Text(String(format: "Size: %.2f×", m.scale))
                         }
+
+                        // BETA 5.2a — DISTANCE (depth). Expressed in × the reference
+                        // (2.0 m) wall depth; 0.5×…3× (1.0–6.0 m). ⌘⌥, / ⌘⌥. are the
+                        // hotkey equivalents. Whether farther keeps apparent size or
+                        // shrinks follows the global toggle below.
+                        HStack {
+                            Stepper(value: Binding(
+                                get: { Double(m.depthMeters / DisplaysTab.referenceDepth) },
+                                set: { model.setDepth(index: m.index,
+                                                      meters: Float($0) * DisplaysTab.referenceDepth) }),
+                                in: 0.5...3.0, step: 0.1) {
+                                Text(String(format: "Distance: %.1f× (%.1f m)",
+                                            m.depthMeters / DisplaysTab.referenceDepth, m.depthMeters))
+                            }
+                            Button("Reset") { model.resetDepth(index: m.index) }
+                                .disabled(abs(m.depthMeters - DisplaysTab.referenceDepth) < 0.01)
+                        }
+
                         Stepper(value: Binding(
                             get: { Double(m.x) },
                             set: { model.setX(index: m.index, Float($0)) }),
@@ -264,6 +295,7 @@ private struct TrackingTab: View {
         ("⌘⌥ arrows", "Nudge selected monitor (⇧ = coarse)"),
         ("⌘⌥ = / −", "Resize selected monitor"),
         ("⌘⌥ [ / ]", "Roll selected monitor (⇧ = coarse)"),
+        ("⌘⌥ , / .", "Move selected monitor closer / farther (⇧ = shrink)"),
     ]
 
     var body: some View {

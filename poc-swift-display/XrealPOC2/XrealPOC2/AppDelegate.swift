@@ -495,6 +495,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let clamped = max(-3.0, min(3.0, delta))
             self.commands.resizeSelectedContinuous(Float(1.0 + clamped * 0.03))
         }
+        // BETA 5.2a: Shift+scroll in Move Mode drives per-monitor distance.
+        eventTap.depthScrollHandler = { [weak self] delta in
+            self?.commands.changeDepthContinuous(delta)
+        }
         eventTap.moveModeKeyHandler = { [weak self] key in
             self?.handleMoveModeKey(key)
         }
@@ -711,7 +715,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 x: Float(slot) * span, y: 0, z: wallDepth, scale: 1.0))
         }
         return Arrangement(version: Arrangement.currentVersion, monitorCount: count,
-                           billboardYawOnly: true, monitors: monitors)
+                           billboardYawOnly: true, monitors: monitors,
+                           distanceKeepsApparentSize: true)
     }
 
     /// Reconcile a loaded arrangement (possibly nil, or with a different count)
@@ -730,7 +735,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return Arrangement(version: Arrangement.currentVersion, monitorCount: count,
                            billboardYawOnly: base.billboardYawOnly, monitors: monitors,
                            compositorOriginX: base.compositorOriginX,
-                           compositorOriginY: base.compositorOriginY)
+                           compositorOriginY: base.compositorOriginY,
+                           distanceKeepsApparentSize: base.distanceKeepsApparentSize)
     }
 
     /// Apply the arrangement to the renderer's monitor quads. Aspect comes
@@ -752,6 +758,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         renderer.setMonitors(specs)
         renderer.billboardMode = arrangement.billboardYawOnly ? .yawOnly : .full
+        // BETA 5.2a: restore the global apparent-size mode (pre-v6 file → keep-apparent).
+        renderer.distanceKeepsApparentSize = arrangement.distanceKeepsApparentSize ?? true
         renderer.selectMonitor(1)
         renderer.onArrangementChanged = { [weak self] in self?.scheduleArrangementSave() }
         rendererConfigured = true
@@ -802,7 +810,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             monitorCount: monitors.count, billboardYawOnly: renderer.isBillboardYawOnly,
             monitors: monitors,
             compositorOriginX: arrangement.compositorOriginX,
-            compositorOriginY: arrangement.compositorOriginY)
+            compositorOriginY: arrangement.compositorOriginY,
+            distanceKeepsApparentSize: renderer.distanceKeepsApparentSize)
     }
 
     /// Rebuild `arrangement` from the renderer's live state + the displays'
@@ -1738,7 +1747,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         arrangement = Arrangement(version: Arrangement.currentVersion,
             monitorCount: arrangement.monitorCount, billboardYawOnly: arrangement.billboardYawOnly,
-            monitors: monitors, compositorOriginX: nil, compositorOriginY: nil)
+            monitors: monitors, compositorOriginX: nil, compositorOriginY: nil,
+            distanceKeepsApparentSize: arrangement.distanceKeepsApparentSize)
         arrangementStore.save(arrangement)
     }
 
@@ -1790,7 +1800,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard changed else { return }
         arrangement = Arrangement(version: Arrangement.currentVersion,
             monitorCount: monitors.count, billboardYawOnly: arrangement.billboardYawOnly,
-            monitors: monitors, compositorOriginX: cx, compositorOriginY: cy)
+            monitors: monitors, compositorOriginX: cx, compositorOriginY: cy,
+            distanceKeepsApparentSize: arrangement.distanceKeepsApparentSize)
         arrangementStore.save(arrangement)
         poc4jLog("config", "saved macOS desktop origins (\(reason)): " +
             "\(monitors.map { "#\($0.index)@(\($0.macOSOriginX ?? 0),\($0.macOSOriginY ?? 0))" }) " +
@@ -2038,6 +2049,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             commands.nudge(dx: dx, dy: dy, coarse: coarse)
         case .rotate(let dir, let coarse):
             commands.rotateMonitor(dir, coarse: coarse)
+        case .changeDepth(let farther, let pure):
+            commands.changeDepth(farther: farther, pure: pure)
         }
     }
 
@@ -2047,6 +2060,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case .nudge(let dx, let dy): commands.nudge(dx: dx, dy: dy, coarse: false)
         case .selectMonitor(let n):  commands.selectMonitor(n)
         case .resize(let up):        commands.resize(up: up)
+        case .depth(let farther):    commands.changeDepth(farther: farther, pure: false)
         case .exit:                  exitMoveMode()
         }
     }
@@ -2533,7 +2547,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         arrangement = Arrangement(version: Arrangement.currentVersion,
             monitorCount: arrangement.monitorCount, billboardYawOnly: arrangement.billboardYawOnly,
             monitors: monitors, compositorOriginX: arrangement.compositorOriginX,
-            compositorOriginY: arrangement.compositorOriginY)
+            compositorOriginY: arrangement.compositorOriginY,
+            distanceKeepsApparentSize: arrangement.distanceKeepsApparentSize)
         arrangementStore.save(arrangement)
     }
 
@@ -2865,7 +2880,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         arrangement = Arrangement(version: Arrangement.currentVersion,
             monitorCount: arrangement.monitorCount, billboardYawOnly: arrangement.billboardYawOnly,
             monitors: monitors, compositorOriginX: arrangement.compositorOriginX,
-            compositorOriginY: arrangement.compositorOriginY)
+            compositorOriginY: arrangement.compositorOriginY,
+            distanceKeepsApparentSize: arrangement.distanceKeepsApparentSize)
         arrangementStore.save(arrangement)
 
         // POC 4J-3f: apply per the chosen mode. If the mirror path isn't live, or
@@ -3026,6 +3042,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var x: Float
         var y: Float
         var scale: Float
+        // BETA 5.2a: distance from the eye, in positive metres (= −worldPosition.z).
+        // Drives the Displays distance stepper; reference (1.0×) = 2.0 m.
+        var depthMeters: Float
         // POC 4J-3c: nil = own (extended desktop); a fingerprint = mirroring that
         // real display. Drives the per-monitor Source picker.
         var mirrorFingerprint: DisplayFingerprint?
@@ -3056,6 +3075,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // POC 4J-3c: the REAL displays a monitor may mirror (own is always offered
         // implicitly by the UI). Empty when nothing but our virtuals + glasses.
         var mirrorSources: [MirrorSourceOption]
+        // BETA 5.2a: the global apparent-size mode for distance changes.
+        var distanceKeepsApparentSize: Bool
     }
 
     /// Everything the Settings window renders, read fresh from live state.
@@ -3080,6 +3101,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 x: live?.worldPosition.x ?? cfg?.x ?? 0,
                 y: live?.worldPosition.y ?? cfg?.y ?? 0,
                 scale: live?.scale ?? cfg?.scale ?? 1.0,
+                depthMeters: -(live?.worldPosition.z ?? cfg?.z ?? wallDepth),
                 mirrorFingerprint: fp,
                 rollDegrees: live?.rollDegrees ?? cfg?.rollDegrees ?? 0,
                 portrait: attached ? monitorIsPortrait(index: n) : (cfg?.portrait ?? false),
@@ -3099,7 +3121,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             logPath: "/tmp/XrealPOC2.log",
             renderFPS: r?.measuredFPS ?? 0,
             layouts: layoutList,
-            mirrorSources: availableMirrorSources())
+            mirrorSources: availableMirrorSources(),
+            distanceKeepsApparentSize: r?.distanceKeepsApparentSize
+                ?? arrangement?.distanceKeepsApparentSize ?? true)
     }
 
     /// Re-assert the render window's frame from the compositor's CURRENT
