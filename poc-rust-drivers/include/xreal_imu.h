@@ -71,10 +71,22 @@
  *   body frame, NOT in the NED frame the quaternion lives in. This
  *   keeps the angular-velocity contract from POC 3A unchanged.
  *
- *   Body frame for angular velocity (as worn):
+ *   Body frame for angular velocity (as worn) — CORRECTED in Beta 5.2x:
  *     +X = across the temples, user-left → user-right
  *     +Y = vertical, floor → ceiling
- *     +Z = lens-normal, user-back → user-front (out the front of the lenses)
+ *     +Z = lens-normal, user-front → user-BACK (out the back of the head)
+ *
+ *   The previous header said +Z pointed out the FRONT and, consequently,
+ *   that gx and gy were "sign-inverted relative to RHR". That reading is
+ *   geometrically impossible: (right, up, forward) is a LEFT-handed
+ *   triple, and the body frame is reached from the (right-handed) chip
+ *   frame purely by proper remaps (ar-drivers' (rx,ry,rz)→(-rx,+rz,+ry)
+ *   and our NzPxNy both have det +1). Re-deriving against the POC 3A
+ *   sign experiments, +Z=backward is the unique assignment consistent
+ *   with all three — and under it the angular velocity is plainly
+ *   RIGHT-HAND-RULE CONFORMANT ON ALL THREE AXES; the per-axis "sign
+ *   inversion" notes below are the same measurements re-labelled, kept
+ *   for the empirical record:
  *
  *   Gyro index → physical rotation axis (from POC 3A axis
  *   characterisation, mean-|gyro| dominance over the rotation window):
@@ -101,11 +113,42 @@
  *                  worn — right temple lifting up, left temple dropping
  *                  down) produces gz > 0. gz IS RHR-CONFORMANT about +Z.
  *
- *   Summary: the angular velocity is RHR-conformant on Z only; X and Y
- *   are sign-inverted relative to RHR. This is a property of the
- *   ar-drivers nreal_air parser's raw-to-body remap (one axis negated,
- *   two swapped; see vendor/ar-drivers/src/nreal_air.rs:363-368), not
- *   of the body-frame definition itself.
+ *   Summary (post-correction): with +Z=backward the angular velocity is
+ *   RHR-conformant on ALL axes — the historical per-axis inversion notes
+ *   above are artifacts of the old (impossible) +Z=forward labelling.
+ *   Accel shares this frame: at rest it reads (0, +g, 0), and a forward
+ *   lean shows up as a NEGATIVE Z (toward the lenses) proper-force
+ *   component. The NzPxNy swap then makes body −Z (forward) the NED
+ *   North axis at AHRS identity — which is why the earth-frame prose
+ *   above ("North is whatever direction the lenses pointed at startup")
+ *   was always correct. Pinned executably by src/fusion.rs tests
+ *   (rest_earth_accel_is_zero / forward_lean_reads_north).
+ *
+ * Linear acceleration frame (xreal_get_pose only — a THIRD frame):
+ *
+ *   Units: metres per second squared, gravity removed.
+ *
+ *   Frame: the NED EARTH frame — the same earth frame the quaternion
+ *   rotates into. lin_accel[0] ≈ North, lin_accel[1] ≈ East,
+ *   lin_accel[2] ≈ Down. As with the quaternion, "North" is true
+ *   magnetic north only after mag convergence; in mag-off mode it is
+ *   whatever direction the lenses pointed at AHRS startup. A renderer
+ *   that consumed the quaternion directly (option (b) above) can use
+ *   lin_accel in the same world frame with no extra transform beyond
+ *   its own NED-to-native axis remap.
+ *
+ *   Computed by fusion-ahrs as q * (accel - gravity_estimate). The
+ *   gravity estimate comes from the ORIENTATION, so any orientation
+ *   error leaks a fraction of 1 g into this output (1° of tilt error
+ *   ≈ 0.17 m/s² of phantom horizontal acceleration). Consumers doing
+ *   double integration MUST treat this as a biased signal: expect a
+ *   nonzero at-rest residual and design decay/springing around it.
+ *
+ *   Unit note (why this getter did not exist before): ar-drivers
+ *   delivers accel in m/s² while fusion-ahrs expects g. Orientation
+ *   never noticed (the AHRS normalizes accel for feedback) but
+ *   linear acceleration would have been garbage. src/fusion.rs now
+ *   converts to g at the AHRS boundary and back to m/s² here.
  *
  * Why two frames? The AHRS quaternion is most useful to consumers when
  * it represents a physically meaningful rotation (body-to-NED, identity
@@ -145,9 +188,21 @@
 #ifndef XREAL_IMU_H
 #define XREAL_IMU_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* One coherent pose sample — every field derived from the SAME IMU event.
+ * Layout mirrors #[repr(C)] struct XrealPose in src/lib.rs.
+ * NOTE the three different frames; see the conventions section above. */
+typedef struct {
+    float quat[4];        /* WXYZ scalar-first, body-to-NED rotation */
+    float ang_vel[3];     /* rad/s, body frame (as xreal_get_angular_velocity) */
+    float lin_accel[3];   /* m/s², gravity removed, NED earth frame (N, E, Down) */
+    uint64_t timestamp_us; /* device clock, microseconds */
+} XrealPose;
 
 /* Initialise: open glasses, start the IMU + fusion thread.
  * Returns 0 on success, -1 if already initialised, -2 if glasses not
@@ -163,6 +218,14 @@ int xreal_get_orientation(float *out);
  * `out`. Returns 0 on success, -1 if not initialised, -3 on null
  * pointer, -4 if no samples received yet. */
 int xreal_get_angular_velocity(float *out);
+
+/* Write the latest full pose (orientation + angular velocity + earth-frame
+ * linear acceleration + device timestamp) to `out`, all from the SAME IMU
+ * sample under one lock acquisition (the atomic pair audit M2 asked for —
+ * prefer this over calling the two single-value getters back to back).
+ * Returns 0 on success, -1 if not initialised, -3 on null pointer,
+ * -4 if no samples received yet. */
+int xreal_get_pose(XrealPose *out);
 
 /* Set the glasses' display mode over the MCU control channel.
  *   mode = 0 → 2D    (1920x1080)

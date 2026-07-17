@@ -41,6 +41,24 @@ impl From<ArError> for RunnerError {
 struct Snapshot {
     quaternion: Option<UnitQuaternion<f32>>,
     angular_velocity: Option<Vector3<f32>>,
+    linear_accel_earth: Option<Vector3<f32>>,
+    timestamp_us: Option<u64>,
+}
+
+/// One coherent pose sample: every field comes from the SAME AccGyro event
+/// (audit M2 — callers that read orientation and angular velocity through
+/// separate getters can pair values from different samples).
+#[derive(Clone, Copy)]
+pub struct PoseSnapshot {
+    /// Body-to-NED rotation, fusion-ahrs native.
+    pub quaternion: UnitQuaternion<f32>,
+    /// rad/s, ar-drivers body frame (pre-NED-swap) — same contract as
+    /// `latest_angular_velocity`.
+    pub angular_velocity: Vector3<f32>,
+    /// m/s², gravity removed, NED earth frame (x=N, y=E, z=Down).
+    pub linear_accel_earth: Vector3<f32>,
+    /// Device clock, microseconds.
+    pub timestamp_us: u64,
 }
 
 /// Owns the glasses handle, the fusion pipeline, and the background IMU thread.
@@ -112,6 +130,19 @@ impl Runner {
         self.snapshot.lock().ok()?.angular_velocity
     }
 
+    /// Snapshot of the most recent full pose (orientation + angular velocity
+    /// + earth-frame linear acceleration + device timestamp), all from the
+    /// same sample under one lock acquisition. `None` until the first sample.
+    pub fn latest_pose(&self) -> Option<PoseSnapshot> {
+        let s = *self.snapshot.lock().ok()?;
+        Some(PoseSnapshot {
+            quaternion: s.quaternion?,
+            angular_velocity: s.angular_velocity?,
+            linear_accel_earth: s.linear_accel_earth?,
+            timestamp_us: s.timestamp_us?,
+        })
+    }
+
     /// Signal the thread, join it, drop the glasses handle. Safe to call
     /// once; further calls do nothing.
     pub fn stop(&mut self) {
@@ -161,9 +192,12 @@ fn run_loop(
                 );
                 let q = pipeline.quaternion();
                 let gv = Vector3::new(gyroscope.x, gyroscope.y, gyroscope.z);
+                let la = pipeline.earth_acceleration_ms2();
                 if let Ok(mut s) = snapshot.lock() {
                     s.quaternion = Some(q);
                     s.angular_velocity = Some(gv);
+                    s.linear_accel_earth = Some(la);
+                    s.timestamp_us = Some(timestamp);
                 }
             }
             Ok(GlassesEvent::Magnetometer {

@@ -5,6 +5,17 @@ use nalgebra::{UnitQuaternion, Vector3};
 /// Air 2 Pro emits AccGyro events at ~1 kHz (see project memory / POC notes).
 const SAMPLE_RATE_HZ: u32 = 1000;
 
+/// ar-drivers' nreal_air parser scales raw accel counts by exactly 9.81 to
+/// produce m/s² (vendor/ar-drivers/src/nreal_air.rs:379-381). fusion-ahrs's
+/// `Ahrs` expects accelerometer input in g: orientation feedback normalizes
+/// the vector so it never noticed the unit mismatch, but
+/// `linear_acceleration()` subtracts a unit-magnitude (1 g) gravity estimate
+/// from the STORED accelerometer — feeding m/s² there would fabricate ~8.8 g
+/// of phantom linear acceleration at rest. We divide by this constant before
+/// the AHRS (after ar-drivers' bias correction, which is applied in m/s²)
+/// and multiply by it again when reporting earth acceleration in m/s².
+const GRAVITY_MS2: f32 = 9.81;
+
 /// Online hard-iron / soft-iron magnetometer calibrator.
 ///
 /// Ports the running-min/max estimator from the Linux reference driver
@@ -144,7 +155,8 @@ impl FusionPipeline {
             gyro[1].to_degrees(),
             gyro[2].to_degrees(),
         );
-        let accel_v = Vector3::new(accel[0], accel[1], accel[2]);
+        // m/s² → g; see GRAVITY_MS2 for why the AHRS must be fed g.
+        let accel_v = Vector3::new(accel[0], accel[1], accel[2]) / GRAVITY_MS2;
 
         // NED alignment swap (POC 3B frame fix). ar-drivers' nreal_air parser
         // delivers gyro/accel in a Y-up body frame: accel-at-rest = (0, +g, 0).
@@ -201,7 +213,89 @@ impl FusionPipeline {
         self.ahrs.quaternion()
     }
 
+    /// Earth-frame linear acceleration in m/s², gravity removed.
+    ///
+    /// Frame: the same NED earth frame the quaternion rotates into —
+    /// x = North, y = East, z = Down (so a stationary-but-mis-estimated
+    /// gravity residual shows up mostly in z). Computed by fusion-ahrs as
+    /// `quaternion * (accelerometer - gravity_estimate)`, both in g, then
+    /// scaled back to m/s² here.
+    pub fn earth_acceleration_ms2(&self) -> Vector3<f32> {
+        self.ahrs.earth_acceleration() * GRAVITY_MS2
+    }
+
     pub fn mag_spans(&self) -> Vector3<f32> {
         self.calibrator.spans()
+    }
+}
+
+/// Beta 5.2x — executable pins for the frame + unit conventions the lean
+/// feature depends on (see the corrected body-frame section of
+/// include/xreal_imu.h). Synthetic samples in the ar-drivers body frame:
+/// +X = user-right, +Y = up, +Z = user-BACK, accel in m/s², at rest
+/// reading (0, +g, 0).
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const G: f32 = 9.81;
+
+    fn settled_pipeline() -> (FusionPipeline, u64) {
+        let mut p = FusionPipeline::new(MagMode::Off);
+        let mut ts = 0u64;
+        // 6 s at 1 kHz — well past the AHRS init ramp — head still.
+        for _ in 0..6000 {
+            ts += 1000;
+            p.update_acc_gyro([0.0, 0.0, 0.0], [0.0, G, 0.0], ts, None);
+        }
+        (p, ts)
+    }
+
+    /// Gravity removal: a resting device must show ~zero earth-frame
+    /// linear acceleration. Guards the m/s²-vs-g unit fix — with the old
+    /// m/s² feed this reads ~8.8 g of phantom acceleration.
+    #[test]
+    fn rest_earth_accel_is_zero() {
+        let (p, _) = settled_pipeline();
+        let a = p.earth_acceleration_ms2();
+        assert!(
+            a.norm() < 0.05,
+            "earth accel at rest should be ~0, got {a:?}"
+        );
+    }
+
+    /// Frame convention: a forward lean (proper force along body −Z, out
+    /// the lenses) must read as +North in the NED earth frame — "North is
+    /// whatever direction the lenses pointed at AHRS startup".
+    #[test]
+    fn forward_lean_reads_north() {
+        let (mut p, mut ts) = settled_pipeline();
+        // 100 ms of a 1 m/s² forward push. Short, so the AHRS's gravity
+        // estimate barely tilts.
+        for _ in 0..100 {
+            ts += 1000;
+            p.update_acc_gyro([0.0, 0.0, 0.0], [0.0, G, -1.0], ts, None);
+        }
+        let a = p.earth_acceleration_ms2();
+        assert!(
+            a.x > 0.8 && a.y.abs() < 0.2 && a.z.abs() < 0.2,
+            "forward lean should be ~(+1, 0, 0) NED, got {a:?}"
+        );
+    }
+
+    /// Frame convention: a rightward lean (proper force along body +X)
+    /// must read as +East.
+    #[test]
+    fn right_lean_reads_east() {
+        let (mut p, mut ts) = settled_pipeline();
+        for _ in 0..100 {
+            ts += 1000;
+            p.update_acc_gyro([0.0, 0.0, 0.0], [1.0, G, 0.0], ts, None);
+        }
+        let a = p.earth_acceleration_ms2();
+        assert!(
+            a.y > 0.8 && a.x.abs() < 0.2 && a.z.abs() < 0.2,
+            "right lean should be ~(0, +1, 0) NED, got {a:?}"
+        );
     }
 }

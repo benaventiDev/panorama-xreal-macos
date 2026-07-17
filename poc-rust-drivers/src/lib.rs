@@ -18,6 +18,23 @@ use ar_drivers::DisplayMode;
 use crate::fusion::MagMode;
 use crate::runner::{Runner, RunnerError};
 
+/// C-visible pose struct — layout must match `XrealPose` in
+/// include/xreal_imu.h exactly. See the header for frame conventions
+/// (three DIFFERENT frames: quat body-to-NED, ang vel body, lin accel
+/// earth-NED).
+#[repr(C)]
+pub struct XrealPose {
+    /// WXYZ scalar-first, body-to-NED.
+    pub quat: [f32; 4],
+    /// rad/s, ar-drivers body frame (same contract as
+    /// xreal_get_angular_velocity).
+    pub ang_vel: [f32; 3],
+    /// m/s², gravity removed, NED earth frame (x=North, y=East, z=Down).
+    pub lin_accel: [f32; 3],
+    /// Device clock, microseconds.
+    pub timestamp_us: u64,
+}
+
 // Holds the live runner (or None when shut down). All four C entry points
 // take this lock briefly; init/shutdown swap the Option, getters only read
 // through it.
@@ -123,6 +140,51 @@ pub extern "C" fn xreal_get_angular_velocity(out: *mut f32) -> c_int {
             *out.add(0) = v.x;
             *out.add(1) = v.y;
             *out.add(2) = v.z;
+        }
+        0
+    }))
+    .unwrap_or(-3)
+}
+
+/// Write the latest full pose (orientation + angular velocity + earth-frame
+/// linear acceleration + device timestamp) into `out`. All fields come from
+/// the SAME IMU sample under one lock acquisition — the atomic-pair getter
+/// recommended by audit M2. See the header for per-field frames and units.
+///
+/// Returns:
+///   0  on success.
+///  -1  if not initialized.
+///  -3  on null pointer or panic.
+///  -4  if no samples received yet.
+#[unsafe(no_mangle)]
+pub extern "C" fn xreal_get_pose(out: *mut XrealPose) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out.is_null() {
+            return -3;
+        }
+        let guard = lock_runner();
+        let runner = match guard.as_ref() {
+            Some(r) => r,
+            None => return -1,
+        };
+        let p = match runner.latest_pose() {
+            Some(p) => p,
+            None => return -4,
+        };
+        let q = p.quaternion;
+        unsafe {
+            (*out).quat = [q.w, q.i, q.j, q.k];
+            (*out).ang_vel = [
+                p.angular_velocity.x,
+                p.angular_velocity.y,
+                p.angular_velocity.z,
+            ];
+            (*out).lin_accel = [
+                p.linear_accel_earth.x,
+                p.linear_accel_earth.y,
+                p.linear_accel_earth.z,
+            ];
+            (*out).timestamp_us = p.timestamp_us;
         }
         0
     }))
