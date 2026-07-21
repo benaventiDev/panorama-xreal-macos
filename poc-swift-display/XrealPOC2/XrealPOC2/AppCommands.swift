@@ -217,6 +217,12 @@ final class AppCommands {
         renderer?.setDistanceKeepsApparentSize(on)
     }
 
+    /// BETA 5.2y — Settings: the gaze-zoom feel. Persists (via AppDelegate) and
+    /// pushes to the live renderer.
+    func setGazeZoomMode(_ mode: Renderer.GazeZoomMode) {
+        app?.gazeZoomMode = mode
+    }
+
     /// Set a monitor's resolution preset; applied per `resolutionApplyMode`
     /// (POC 4J-3f: live-surgical / full-rebuild / on-reconnect).
     func setResolution(index: Int, width: Int, height: Int) {

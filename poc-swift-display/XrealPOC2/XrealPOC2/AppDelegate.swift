@@ -314,6 +314,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // can change (park / reposition / guardian settle).
     private let eventTap = EventTapController()
 
+    // Beta 5.2y — trackpad pinch drives gaze zoom. Magnify is an NSEvent gesture,
+    // NOT a low-level CGEvent, so the CGEventTap never sees it — observe it with
+    // NSEvent monitors instead (global = pinches sent to OTHER apps while the AR
+    // wall is up; local = when our own window is key). Observe-only, never consume.
+    private var pinchGlobalMonitor: Any?
+    private var pinchLocalMonitor: Any?
+
     // POC 4J-3a: the single command layer every input surface dispatches into
     // (global hotkeys, in-app keys, menu-bar items). Created at launch.
     private(set) var commands: AppCommands!
@@ -348,6 +355,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 .map(Float.init) ?? defaultMoveSensitivity
         }
         set { UserDefaults.standard.set(Double(newValue), forKey: moveSensitivityKey) }
+    }
+
+    /// BETA 5.2y — the gaze-zoom "feel" (analog / fixed-hold / fixed-toggle),
+    /// chosen in Settings. The ONLY persisted zoom state — the live zoom
+    /// progress/target stay transient on the renderer, so release always
+    /// restores the layout. Default = .analog.
+    private let gazeZoomModeKey = "gazeZoomMode"
+    var gazeZoomMode: Renderer.GazeZoomMode {
+        get { Renderer.GazeZoomMode(rawValue: UserDefaults.standard.string(forKey: gazeZoomModeKey) ?? "") ?? .analog }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: gazeZoomModeKey)
+            activeRenderer?.zoomMode = newValue
+        }
     }
 
     // POC 4J-3b (Task 2) — named layout slots, persisted beside arrangement.json.
@@ -502,6 +522,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         eventTap.moveModeKeyHandler = { [weak self] key in
             self?.handleMoveModeKey(key)
         }
+        // Beta 5.2y — gaze zoom ("magnifier"): trackpad pinch is the primary
+        // driver; ⌘⌥Z held is the guaranteed fallback. Both route straight to
+        // the renderer (drift-free, transient — no persisted runtime state).
+        eventTap.pinchHandler = { [weak self] mag in
+            self?.activeRenderer?.zoomPinch(magnification: mag)
+        }
+        eventTap.zoomKeyHandler = { [weak self] down in
+            self?.activeRenderer?.zoomKeyHold(down)
+        }
+        // Real pinch source: NSEvent magnify monitors (the CGEventTap can't see
+        // gesture events). Global catches pinches while another app is focused
+        // (the normal AR case); local catches them when our window is key.
+        pinchGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .magnify) { [weak self] event in
+            self?.handleZoomPinch(event)
+        }
+        pinchLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { [weak self] event in
+            self?.handleZoomPinch(event)
+            return event   // observe only — don't swallow
+        }
 
         // POC 4J-3a: the menu-bar status item — the daily surface. Present from
         // launch (LSUIElement app, no Dock icon); its state live-updates as the
@@ -579,7 +618,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Beta 5.2y — forward a trackpad pinch to gaze zoom ONLY when the gate
+    /// modifier (⌥ Option) is held. Plain pinches stay owned by whatever app is
+    /// focused, so we never double-fire on a pinch meant for Preview/Safari/etc.
+    private func handleZoomPinch(_ event: NSEvent) {
+        guard event.modifierFlags.contains(.option) else { return }
+        activeRenderer?.zoomPinch(magnification: Double(event.magnification))
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        if let m = pinchGlobalMonitor { NSEvent.removeMonitor(m); pinchGlobalMonitor = nil }
+        if let m = pinchLocalMonitor { NSEvent.removeMonitor(m); pinchLocalMonitor = nil }
         teardownMirrorArchitecture(reason: "applicationWillTerminate")
         // The 26.5 scramble replay fires on our OWN teardown too (probe
         // extra finding 1 — the glasses re-mirrored the LG right after the
@@ -761,6 +810,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // BETA 5.2a: restore the global apparent-size mode (pre-v6 file / unset →
         // natural pure depth, the wear-test default).
         renderer.distanceKeepsApparentSize = arrangement.distanceKeepsApparentSize ?? false
+        renderer.zoomMode = gazeZoomMode        // BETA 5.2y — apply persisted feel
         renderer.selectMonitor(1)
         renderer.onArrangementChanged = { [weak self] in self?.scheduleArrangementSave() }
         rendererConfigured = true
@@ -2052,6 +2102,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             commands.rotateMonitor(dir, coarse: coarse)
         case .changeDepth(let farther, let pure):
             commands.changeDepth(farther: farther, pure: pure)
+        case .resetZoom:
+            activeRenderer?.resetZoom()
         }
     }
 
@@ -3078,6 +3130,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var mirrorSources: [MirrorSourceOption]
         // BETA 5.2a: the global apparent-size mode for distance changes.
         var distanceKeepsApparentSize: Bool
+        // BETA 5.2y: the gaze-zoom feel (analog / fixed-hold / fixed-toggle).
+        var gazeZoomMode: Renderer.GazeZoomMode
     }
 
     /// Everything the Settings window renders, read fresh from live state.
@@ -3124,7 +3178,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             layouts: layoutList,
             mirrorSources: availableMirrorSources(),
             distanceKeepsApparentSize: r?.distanceKeepsApparentSize
-                ?? arrangement?.distanceKeepsApparentSize ?? false)
+                ?? arrangement?.distanceKeepsApparentSize ?? false,
+            gazeZoomMode: gazeZoomMode)
     }
 
     /// Re-assert the render window's frame from the compositor's CURRENT
