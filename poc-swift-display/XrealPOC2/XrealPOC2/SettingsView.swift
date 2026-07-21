@@ -296,6 +296,9 @@ private struct TrackingTab: View {
         ("⌘⌥ = / −", "Resize selected monitor"),
         ("⌘⌥ [ / ]", "Roll selected monitor (⇧ = coarse)"),
         ("⌘⌥ , / .", "Move selected monitor closer / farther (⇧ = shrink)"),
+        ("⌘⌥Z (hold)", "Gaze Zoom the monitor you're looking at"),
+        ("⌥ + pinch", "Gaze Zoom via trackpad (⌥ keeps plain pinch free)"),
+        ("⌘⌥X", "Release Gaze Zoom"),
     ]
 
     var body: some View {
@@ -323,6 +326,23 @@ private struct TrackingTab: View {
                         set: { model.setMoveSensitivity(Float($0)) }),
                         in: 0.0005...0.005)
                 }
+            }
+
+            Section("Gaze Zoom") {
+                Picker("Feel", selection: Binding(
+                    get: { model.gazeZoomMode },
+                    set: { model.setGazeZoomMode($0) })) {
+                    ForEach(Renderer.GazeZoomMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.radioGroup)
+                Text("Look at a monitor, then hold ⌥ and pinch-open on the trackpad (or hold ⌘⌥Z) "
+                     + "to pull it closer. ⌘⌥X springs it back to normal. The ⌥ modifier keeps "
+                     + "plain pinches free for your other apps. Analog holds the zoom where you "
+                     + "stop; the Fixed feels spring back when you let go.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Startup") {

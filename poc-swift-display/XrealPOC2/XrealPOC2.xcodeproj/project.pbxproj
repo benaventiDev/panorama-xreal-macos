@@ -269,7 +269,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
-			shellScript = "export PATH=\"$HOME/.cargo/bin:$PATH\"\ncd ${SRCROOT}/../../poc-rust-drivers\ncargo build --release\n";
+			shellScript = "export PATH=\"$HOME/.cargo/bin:$PATH\"\ncd ${SRCROOT}/../../poc-rust-drivers\ncargo build --release\n# Beta 5.2y: sign the Rust dylib with the app's identity so its Team ID matches\n# (else hardened-runtime library validation aborts the app at launch via dyld).\nif [ -n \"${EXPANDED_CODE_SIGN_IDENTITY}\" ] && [ \"${EXPANDED_CODE_SIGN_IDENTITY}\" != \"-\" ]; then codesign --force --options runtime --sign \"${EXPANDED_CODE_SIGN_IDENTITY}\" \"target/release/libxreal_imu.dylib\"; fi\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

@@ -28,6 +28,8 @@ final class SettingsModel: ObservableObject {
     // BETA 5.2a — global apparent-size mode for the distance control (default off:
     // natural pure depth — closer bigger, farther smaller).
     @Published private(set) var distanceKeepsApparentSize = false
+    // BETA 5.2y — gaze-zoom feel (analog / fixed-hold / fixed-toggle).
+    @Published private(set) var gazeZoomMode: Renderer.GazeZoomMode = .analog
     @Published private(set) var statusText = ""
     @Published private(set) var appVersion = ""
     @Published private(set) var logPath = ""
@@ -63,6 +65,7 @@ final class SettingsModel: ObservableObject {
         launchAtLogin = s.launchAtLogin
         moveSensitivity = s.moveSensitivity
         distanceKeepsApparentSize = s.distanceKeepsApparentSize
+        gazeZoomMode = s.gazeZoomMode
         statusText = s.statusText
         appVersion = s.appVersion
         logPath = s.logPath
@@ -126,6 +129,11 @@ final class SettingsModel: ObservableObject {
     func setDistanceKeepsApparentSize(_ on: Bool) {
         commands.setDistanceKeepsApparentSize(on)
         reload()
+    }
+    /// BETA 5.2y — pick the gaze-zoom feel.
+    func setGazeZoomMode(_ mode: Renderer.GazeZoomMode) {
+        commands.setGazeZoomMode(mode)
+        gazeZoomMode = mode
     }
     func setSource(index: Int, _ source: MonitorSource) {
         commands.setMonitorSource(index: index, source)

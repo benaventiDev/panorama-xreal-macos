@@ -47,6 +47,7 @@ enum HotkeyAction {
     // BETA 5.2a — per-monitor DISTANCE: ⌘⌥, = closer, ⌘⌥. = farther. ⇧ = pure
     // depth (let it shrink) instead of the default keep-apparent-size dolly.
     case changeDepth(farther: Bool, pure: Bool) // ⌘⌥, / ⌘⌥. (+⇧ = pure depth)
+    case resetZoom                     // BETA 5.2y — ⌘⌥X (keyCode 7) release/unlatch gaze zoom
 }
 
 /// POC 4J-3a — while Move Mode is active the tap swallows PLAIN (unmodified)
@@ -114,6 +115,18 @@ final class EventTapController {
     /// A plain-key move-mode control fired (arrows / 1-2-3 / =/- / Esc).
     var moveModeKeyHandler: ((MoveModeKey) -> Void)?
 
+    // MARK: - Beta 5.2y gaze zoom
+
+    /// Trackpad pinch magnification delta (per gesture event). Positive = pinch
+    /// open (zoom in), negative = pinch close (release). Observe-only.
+    var pinchHandler: ((Double) -> Void)?
+    /// ⌘⌥Z key-hold zoom: true = down/held (auto-repeat re-asserts), false = up.
+    var zoomKeyHandler: ((Bool) -> Void)?
+    /// NSEventTypeMagnify raw value — no named CGEventType exists for it.
+    static let magnifyRawType: UInt32 = 30
+    /// keyCode for 'z' (the zoom-hold key).
+    private static let zoomKeyCode: Int64 = 6
+
     var isRunning: Bool { tap != nil }
 
     // MARK: - Lifecycle
@@ -138,7 +151,13 @@ final class EventTapController {
             (1 << CGEventType.rightMouseDragged.rawValue) |
             (1 << CGEventType.otherMouseDragged.rawValue) |
             (1 << CGEventType.scrollWheel.rawValue) |
-            (1 << CGEventType.keyDown.rawValue)
+            (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.keyUp.rawValue) |   // Beta 5.2y zoom key-hold release
+            // Beta 5.2y — trackpad pinch (NSEventTypeMagnify = 30) has no named
+            // CGEventType; tap it by raw bit and read magnification via NSEvent
+            // in the callback. Gesture-event tapping is best-effort — the zoom
+            // has a ⌘⌥Z key-hold fallback if these don't arrive.
+            (1 << EventTapController.magnifyRawType)
 
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         guard let newTap = CGEvent.tapCreate(
@@ -182,6 +201,15 @@ final class EventTapController {
     // MARK: - Event handling (main thread)
 
     fileprivate func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        // Beta 5.2y — trackpad pinch (raw type 30, no named CGEventType case).
+        // Observe only: never swallow, so normal app pinch still works when the
+        // user isn't using the AR magnifier.
+        if type.rawValue == EventTapController.magnifyRawType {
+            if let ns = NSEvent(cgEvent: event) {
+                pinchHandler?(ns.magnification)
+            }
+            return Unmanaged.passUnretained(event)
+        }
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             // The system disables a tap whose callback ran too long, or on
@@ -193,10 +221,22 @@ final class EventTapController {
             return Unmanaged.passUnretained(event)
 
         case .keyDown:
+            // Beta 5.2y — ⌘⌥Z held drives the zoom (auto-repeat keyDowns
+            // re-assert "held"; keyUp releases). Handle before the generic
+            // hotkey path and swallow so it doesn't leak to the focused app.
+            if isZoomHoldKey(event) { zoomKeyHandler?(true); return nil }
             // Move Mode owns plain keys first so they can't leak to the app
             // behind the AR view; ⌘⌥ hotkeys (incl. ⌘⌥M to exit) still work.
             if moveModeActive, handleMoveModeKey(event) { return nil }
             if handleHotkey(event) { return nil } // swallow — don't let the focused app also see it
+            return Unmanaged.passUnretained(event)
+
+        case .keyUp:
+            // Beta 5.2y — release of the zoom-hold key (match keyCode only;
+            // modifiers may already be up). Springs the zoom back.
+            if event.getIntegerValueField(.keyboardEventKeycode) == EventTapController.zoomKeyCode {
+                zoomKeyHandler?(false)
+            }
             return Unmanaged.passUnretained(event)
 
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
@@ -309,6 +349,14 @@ final class EventTapController {
 
     // MARK: - Task B: global hotkeys
 
+    /// Beta 5.2y — is this a ⌘⌥Z keyDown (the zoom-hold key)?
+    private func isZoomHoldKey(_ event: CGEvent) -> Bool {
+        let flags = event.flags
+        return event.getIntegerValueField(.keyboardEventKeycode) == EventTapController.zoomKeyCode
+            && flags.contains(.maskCommand) && flags.contains(.maskAlternate)
+            && !flags.contains(.maskControl)
+    }
+
     /// Match ⌘⌥ + {= - R B 1 2 3 arrows}. Returns true (swallow) only on an
     /// exact match; any other key or modifier combo passes through untouched
     /// so we never steal a plain keystroke from the focused app. Shift is
@@ -347,6 +395,7 @@ final class EventTapController {
         case 11 where !shift: action = .toggleBillboard // B
         case 46 where !shift: action = .toggleMoveMode  // M
         case 34 where !shift: action = .identify        // I
+        case 7 where !shift: action = .resetZoom        // X — BETA 5.2y release/unlatch zoom
         case 18 where !shift: action = .selectMonitor(1) // 1
         case 19 where !shift: action = .selectMonitor(2) // 2
         case 20 where !shift: action = .selectMonitor(3) // 3

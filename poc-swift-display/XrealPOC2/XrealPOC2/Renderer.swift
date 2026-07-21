@@ -193,6 +193,64 @@ class Renderer: NSObject, MTKViewDelegate {
     var moveModeActive = false
     private let moveHighlightColor = SIMD4<Float>(1.0, 0.55, 0.10, 1.0) // vivid orange frame
 
+    // MARK: - Beta 5.2y — gaze zoom ("magnifier")
+    //
+    // A user-driven, drift-free zoom (the safe alternative to the abandoned
+    // lean parallax): you point your head at a monitor, engage an analog
+    // control (trackpad pinch, or the ⌘⌥Z key-hold fallback), and that monitor
+    // eases CLOSER. Uses ONLY the orientation quaternion (drift-free) to pick
+    // the target + the user's own input for the amount, so it cannot swim,
+    // glide, or drift — the failure modes that killed lean parallax. The zoom
+    // is a TRANSIENT render-time dolly of the target monitor's position about
+    // the eye (worldPosition·k, which keeps whatever you look at centred as it
+    // grows); worldPosition itself is never mutated, so nothing is saved and
+    // release restores the layout exactly.
+    //
+    // Three selectable "feels" (Settings picker → `zoomMode`):
+    //  • analog      — hold → grows at a constant speed; RELEASE FREEZES it
+    //                  wherever you stopped (stop at any level you like) and it
+    //                  stays there; ⌘⌥X springs it back to normal.
+    //  • fixedHold   — engage → eases to ONE fixed level and holds while held;
+    //                  release → springs back. Like holding a loupe up.
+    //  • fixedToggle — a press snaps to the fixed level and stays hands-free;
+    //                  press again (or reset) → back.
+    enum GazeZoomMode: String, CaseIterable, Identifiable {
+        case analog, fixedHold, fixedToggle
+        var id: String { rawValue }
+        /// Human label for the Settings picker.
+        var displayName: String {
+            switch self {
+            case .analog:      return "Analog — grow & hold anywhere"
+            case .fixedHold:   return "Fixed — hold to view"
+            case .fixedToggle: return "Fixed — press to toggle"
+            }
+        }
+    }
+    /// Set by AppDelegate from the persisted `gazeZoomMode` preference.
+    var zoomMode: GazeZoomMode = .analog
+
+    private var zoomProgress: Float = 0        // 0 = neutral … 1 = max
+    private var zoomTargetIndex: Int?          // monitor captured at engage
+    private var zoomResetting = false          // springing back to normal (⌘⌥X / pinch-close)
+    private var zoomToggleActive = false       // fixedToggle: latched on by a press
+    private var zoomKeyDown = false            // ⌘⌥Z key-hold path
+    private var zoomPinchActiveUntil: CFTimeInterval = 0  // pinch path (recent activity)
+    private var zoomWasEngaged = false
+    private var zoomLastTime: CFTimeInterval?
+    /// Regular grow speed (progress/sec): full zoom in ~1.7 s.
+    private let zoomRampPerSec: Float = 0.6
+    /// Spring-back speed on release (faster than grow, still smooth).
+    private let zoomSpringPerSec: Float = 1.4
+    /// Closest the target dollies at full zoom: 0.45 = 45% of its distance
+    /// (≈2.2× larger). Text stays crisp — it's a nearer virtual screen, not a
+    /// magnified bitmap.
+    private let zoomMinDepthFactor: Float = 0.45
+    /// A pinch is "active" if a zoom-in gesture arrived within this window.
+    private let zoomPinchHold: CFTimeInterval = 0.18
+    /// Progress the fixed modes ease to and hold (1.0 = same closeness as
+    /// analog-max, so the three feels reach the same magnification).
+    private let zoomFixedLevel: Float = 1.0
+
     // POC 4E — billboard mode is GLOBAL (the whole wall shares one facing
     // rule). Default .yawOnly (wall-mounted feel) per the 4E wear-test.
     enum BillboardMode { case full, yawOnly }
@@ -454,6 +512,132 @@ class Renderer: NSObject, MTKViewDelegate {
         toastText = text
         toastShownAt = CACurrentMediaTime()
         print("Toast: \(text)")
+    }
+
+    // MARK: - Beta 5.2y — gaze zoom input + update
+
+    /// Trackpad-pinch input. `magnification` > 0 = pinch OPEN (zoom in) — keeps
+    /// the zoom engaged; < 0 = pinch CLOSE — releases + un-latches.
+    func zoomPinch(magnification: Double) {
+        if magnification > 0 {
+            zoomPinchActiveUntil = CACurrentMediaTime() + zoomPinchHold
+            poc4jLog("zoom", String(format: "pinch open %.3f", magnification))
+        } else if magnification < 0 {
+            zoomResetting = true
+            zoomToggleActive = false
+            zoomPinchActiveUntil = 0
+            zoomKeyDown = false
+            poc4jLog("zoom", String(format: "pinch close %.3f — release", magnification))
+        }
+    }
+
+    /// ⌘⌥Z key-hold input (guaranteed to work even if global pinch capture
+    /// doesn't): held = engage (grow), released = spring back.
+    ///
+    /// macOS delivers auto-repeat keyDowns while the key is held, so act ONLY on
+    /// the rising edge (up→down). Clearing the latch on every repeat would
+    /// un-latch then re-latch each frame — re-firing the "Zoom locked" toast
+    /// forever and spamming the log.
+    func zoomKeyHold(_ down: Bool) {
+        let rising = down && !zoomKeyDown
+        if rising { poc4jLog("zoom", "key-hold engage") }
+        if !down && zoomKeyDown { poc4jLog("zoom", "key-hold release") }
+        zoomKeyDown = down
+        if rising { zoomResetting = false }   // a fresh press cancels a reset-in-progress → keep growing
+    }
+
+    /// Reset (⌘⌥X) — spring the target back to its real size.
+    func resetZoom() {
+        zoomResetting = true
+        zoomToggleActive = false
+        zoomKeyDown = false
+        zoomPinchActiveUntil = 0
+        showToast("Zoom released")
+        poc4jLog("zoom", "reset")
+    }
+
+    /// Which monitor is the head pointing at right now? (drift-free: uses only
+    /// the render rotation.) Returns the monitor whose centre direction is
+    /// closest to head-forward, if within a generous cone.
+    private func gazeTargetIndex(headRotation: float4x4) -> Int? {
+        // Camera forward in world = headRotation · (0,0,-1).
+        let f4 = headRotation * SIMD4<Float>(0, 0, -1, 0)
+        let fwd = simd_normalize(SIMD3<Float>(f4.x, f4.y, f4.z))
+        var best: Int?
+        var bestDot: Float = 0.5   // ~60° cone; ignore monitors off to the side
+        for m in monitors {
+            let c = m.worldPosition
+            let len = simd_length(c)
+            guard len > 1e-4 else { continue }
+            let d = simd_dot(fwd, c / len)
+            if d > bestDot { bestDot = d; best = m.index }
+        }
+        return best
+    }
+
+    /// Per-frame zoom state machine: resolve engagement, ramp/spring the
+    /// progress at a constant rate, capture the gaze target on a fresh engage.
+    /// The shared ramp-up/spring-down machine differs by mode only in (a) what
+    /// counts as "active" and (b) the cap it ramps toward.
+    private func updateZoom(now: CFTimeInterval, headRotation: float4x4) {
+        let dt = Float(min(max(now - (zoomLastTime ?? now), 0), 0.05))
+        zoomLastTime = now
+
+        // Level engagement: is the control held/active right now?
+        let engaged = zoomKeyDown || now < zoomPinchActiveUntil
+        let rising = engaged && !zoomWasEngaged
+
+        // Rising edge with no zoom in progress → capture what we're looking at.
+        if rising && zoomProgress <= 0.001 {
+            zoomTargetIndex = gazeTargetIndex(headRotation: headRotation)
+            poc4jLog("zoom", "engage — target monitor \(zoomTargetIndex.map(String.init) ?? "none")")
+        }
+
+        // fixedToggle: a rising edge flips the hands-free latch.
+        if zoomMode == .fixedToggle && rising {
+            zoomToggleActive.toggle()
+            poc4jLog("zoom", "toggle → \(zoomToggleActive ? "on" : "off")")
+        }
+        zoomWasEngaged = engaged
+
+        // Does the current mode want the zoom growing/held this frame?
+        let active: Bool
+        switch zoomMode {
+        case .analog, .fixedHold: active = engaged
+        case .fixedToggle:        active = zoomToggleActive
+        }
+        // The cap the progress ramps toward while active.
+        let cap: Float = (zoomMode == .analog) ? 1.0 : zoomFixedLevel
+
+        if zoomResetting {
+            // ⌘⌥X (or pinch-close) requested a full spring back to normal.
+            zoomProgress -= zoomSpringPerSec * dt
+            if zoomProgress <= 0 {
+                zoomProgress = 0
+                zoomResetting = false
+                zoomTargetIndex = nil
+            }
+        } else if active && zoomTargetIndex != nil {
+            // Grow toward the cap at the steady rate.
+            zoomProgress = min(cap, zoomProgress + zoomRampPerSec * dt)
+        } else if zoomMode == .analog {
+            // Analog: releasing FREEZES the zoom wherever you stopped — it holds
+            // there until ⌘⌥X. (The "stop at any point" behaviour.)
+        } else {
+            // Fixed modes: releasing springs back to normal on its own.
+            zoomProgress -= zoomSpringPerSec * dt
+            if zoomProgress <= 0 {
+                zoomProgress = 0
+                zoomTargetIndex = nil
+            }
+        }
+    }
+
+    /// The transient depth multiplier for a monitor this frame (1 = unchanged).
+    /// Only the gaze target is affected; worldPosition is never mutated.
+    private func zoomDepthFactor(for index: Int) -> Float {
+        guard zoomProgress > 0.001, index == zoomTargetIndex else { return 1 }
+        return 1 - zoomProgress * (1 - zoomMinDepthFactor)
     }
 
     /// POC 4J-3e follow-up — show the full-view "Adjusting resolution…" wait cover
@@ -1019,6 +1203,12 @@ class Renderer: NSObject, MTKViewDelegate {
             }
         }
         lastDrawTime = now
+
+        // Beta 5.2y — advance the gaze-zoom state machine (target pick + ramp).
+        // headRotation is identity until the reference is captured, so the gaze
+        // pick simply finds nothing meaningful and progress springs to 0.
+        updateZoom(now: now, headRotation: headRotation)
+
         // POC 4J-3g — while a (re)calibration is in flight (initial calibration or a
         // pending recenter waiting for a still moment), hold the anchor monitor's
         // border SOLID as progress feedback; it fades out once the reference locks
@@ -1053,17 +1243,23 @@ class Renderer: NSObject, MTKViewDelegate {
             for m in drawOrder {
                 let widthM = baseMonitorHeight * m.aspect * m.scale
                 let heightM = baseMonitorHeight * m.scale
+                // Beta 5.2y — gaze zoom: dolly the target monitor closer about
+                // the eye (worldPosition·k) THIS FRAME ONLY. k<1 = nearer/larger,
+                // and scaling about the eye keeps its viewing direction fixed so
+                // it grows in place around where you're looking. worldPosition is
+                // never mutated — release restores the layout exactly.
+                let effPos = m.worldPosition * zoomDepthFactor(for: m.index)
                 // POC 4J-3c: in yaw-only mode, additionally pitch each panel to face
                 // the eye vertically by its height (level = flat, higher/lower tilt
                 // toward you). Full-billboard already faces the eye on all axes.
-                let pitch = billboardMode == .yawOnly ? facePitch(for: m.worldPosition) : 0
+                let pitch = billboardMode == .yawOnly ? facePitch(for: effPos) : 0
                 // POC 4J-3d (Feature A): compose the cosmetic roll LAST — after the
                 // billboard facing + face-pitch — so it tilts about the panel's own
                 // face axis wherever it hangs, in both billboard modes. Applied
                 // before the (non-uniform) scale so the panel is sized correctly
                 // then tilted, not sheared.
                 let roll = m.rollDegrees * (.pi / 180.0)
-                let base = translationMatrix(m.worldPosition) * billboardRotation
+                let base = translationMatrix(effPos) * billboardRotation
                     * rotationXMatrix(pitch) * rotationZMatrix(roll)
 
                 // POC 4J-3e — curve along the LONG axis: landscape (aspect ≥ 1)
