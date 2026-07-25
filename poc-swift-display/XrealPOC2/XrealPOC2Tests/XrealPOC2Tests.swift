@@ -6,7 +6,7 @@
 //
 
 import Testing
-@testable import XrealPOC2
+@testable import Panorama   // app module was renamed XrealPOC2 → Panorama (4J-4 packaging)
 
 struct XrealPOC2Tests {
 
