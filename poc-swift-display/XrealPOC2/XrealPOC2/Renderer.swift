@@ -172,6 +172,18 @@ class Renderer: NSObject, MTKViewDelegate {
     private let toastHold: Double = 2.2
     private let toastFade: Double = 0.6
 
+    // FIX-2 follow-up (2026-07-25, user request) — a HEAD-LOCKED notice shown
+    // dead-centre in the lenses. Anchored to the head (like the "Adjusting…"
+    // overlay) so it sits at the centre of the FoV wherever the user looks — NOT
+    // billboarded below the wall like the toast above (which the user reported
+    // lands outside the glasses' view). Used for the distance readout "N:X.Xm" on a
+    // distance change AND the ⌘⌥R recenter status ("…hold still…" / "Recentered"),
+    // both moved here from showToast. Brief hold, then fades. Set by showCenterNotice().
+    private var centerNoticeShownAt: CFTimeInterval = 0
+    private var centerNoticeText: String = ""
+    private let centerNoticeHold: Double = 1.8
+    private let centerNoticeFade: Double = 0.7
+
     // POC 4J-3e follow-up — a full-FoV, head-locked black cover + "Adjusting
     // resolution…" caption shown while a monitor's virtual display is rebuilt for a
     // resolution change. Resizing a live virtual on 26.5 unavoidably churns the
@@ -250,6 +262,16 @@ class Renderer: NSObject, MTKViewDelegate {
     /// Progress the fixed modes ease to and hold (1.0 = same closeness as
     /// analog-max, so the three feels reach the same magnification).
     private let zoomFixedLevel: Float = 1.0
+
+    // FIX-2 (2026-07-25) — occlusion draw-order.
+    /// Two monitors within this many metres of depth count as "equal distance":
+    /// the raw `!=` float compare almost never ties, so the `lastSelectedTick`
+    /// tie-break never fired. Real distinct depths differ by ≥ one 0.15 m step,
+    /// so 1 mm cleanly separates float-noise ties from genuine ordering.
+    private let depthEqualEpsilon: Float = 1e-3
+    /// Last logged draw-order signature — the regression-guard log only emits
+    /// when the resolved order (or a depth in it) actually changes.
+    private var lastLoggedDrawSig = ""
 
     // POC 4E — billboard mode is GLOBAL (the whole wall shares one facing
     // rule). Default .yawOnly (wall-mounted feel) per the 4E wear-test.
@@ -514,6 +536,15 @@ class Renderer: NSObject, MTKViewDelegate {
         print("Toast: \(text)")
     }
 
+    /// FIX-2 follow-up — flash a HEAD-LOCKED notice dead-centre in the lenses (vs
+    /// showToast, which billboards below the wall, out of the FoV). Used for the
+    /// distance readout and the ⌘⌥R recenter status. Purely visual.
+    func showCenterNotice(_ text: String) {
+        centerNoticeText = text
+        centerNoticeShownAt = CACurrentMediaTime()
+        print("Notice: \(text)")
+    }
+
     // MARK: - Beta 5.2y — gaze zoom input + update
 
     /// Trackpad-pinch input. `magnification` > 0 = pinch OPEN (zoom in) — keeps
@@ -769,6 +800,25 @@ class Renderer: NSObject, MTKViewDelegate {
     /// A monitor's current distance from the eye, in positive metres (= −z).
     private func depthMeters(_ m: VirtualMonitor) -> Float { -m.worldPosition.z }
 
+    /// FIX-2 (2026-07-25) — occlusion draw order as a PURE, unit-testable function
+    /// (see `XrealPOC2Tests/OcclusionOrderTests`). The renderer has no depth buffer,
+    /// so paint order IS occlusion: return `items` sorted FAR→NEAR so the last
+    /// element paints on top. `effectiveZ` MUST be the depth actually drawn — i.e.
+    /// `worldPosition.z · zoomDepthFactor` — not the stored z, so a held gaze zoom
+    /// (Beta 5.2y) can't make the sort key disagree with the rendered depth. Depths
+    /// within `epsilon` are "equal distance" and break by `tick` (the higher
+    /// `lastSelectedTick` sorts last → most-recently-selected on top); a raw `!=`
+    /// float compare almost never ties, so that tie-break used never to fire.
+    static func occlusionSorted<T>(_ items: [T], epsilon: Float,
+                                   effectiveZ: (T) -> Float,
+                                   tick: (T) -> Int) -> [T] {
+        items.sorted { a, b in
+            let za = effectiveZ(a), zb = effectiveZ(b)
+            if abs(za - zb) > epsilon { return za < zb }
+            return tick(a) < tick(b)
+        }
+    }
+
     /// Move `m` to an absolute distance (positive metres), clamped to the comfort
     /// range. The whole position is DOLLIED along the eye-ray (world x/y AND z scale
     /// by the depth ratio) so the monitor's centre keeps its DIRECTION in the view —
@@ -794,11 +844,14 @@ class Renderer: NSObject, MTKViewDelegate {
         return target
     }
 
-    /// Format + flash the distance toast, and log. Central so every distance path
+    /// Format + flash the distance readout, and log. Central so every distance path
     /// (hotkey, Settings, reset) reports identically. `pure` marks a shrink change.
+    /// The AR feedback is the head-locked "N:X.Xm" readout centred in the lenses
+    /// (user request 2026-07-25) — showing the absolute distance in metres rather
+    /// than the old ×-factor toast.
     private func announceDepth(index: Int, meters: Float, pure: Bool) {
         let factor = meters / referenceDepthMeters
-        showToast(String(format: "Monitor %d — %.1f× distance", index, factor))
+        showCenterNotice(String(format: "%d:%.1fm", index, meters))
         print(String(format: "Monitor %d distance: %.2f m (%.2f×)%@",
                      index, meters, factor, pure ? " [pure depth]" : ""))
     }
@@ -896,7 +949,7 @@ class Renderer: NSObject, MTKViewDelegate {
         calibrationStartTime = CFAbsoluteTimeGetCurrent()
         recenterRequestedAt = CACurrentMediaTime()
         selectionShownAt = CACurrentMediaTime()   // flash the anchor monitor now
-        showToast("Recentering on Monitor \(selectedIndex) — hold still…")
+        showCenterNotice("Recentering Monitor \(selectedIndex)\nhold still…")
         poc4jLog("recenter", "requested — anchor = monitor \(selectedIndex), " +
             "waiting for a still moment (timeout \(recenterTimeout)s)")
     }
@@ -1125,7 +1178,7 @@ class Renderer: NSObject, MTKViewDelegate {
                             // start the anchor border's fade-out (held solid while calibrating).
                             centerSelectedMonitorInFOV(predicted)
                             selectionShownAt = CACurrentMediaTime()
-                            showToast("Recentered")
+                            showCenterNotice("Recentered")
                             poc4jLog("recenter", String(format: "captured after %.1fs (%@) — " +
                                 "selected monitor %d centred", elapsed,
                                 recenterTimedOut ? "timeout" : "still", selectedIndex))
@@ -1223,6 +1276,9 @@ class Renderer: NSObject, MTKViewDelegate {
                                          fade: tutorialFade, now: now)
         let toastAlpha = overlayAlpha(shownAt: toastShownAt, hold: toastHold,
                                       fade: toastFade, now: now)
+        let centerNoticeAlpha = overlayAlpha(shownAt: centerNoticeShownAt,
+                                             hold: centerNoticeHold,
+                                             fade: centerNoticeFade, now: now)
         let adjustingAlpha = overlayAlpha(shownAt: adjustingShownAt, hold: adjustingHold,
                                           fade: adjustingFade, now: now)
 
@@ -1230,11 +1286,41 @@ class Renderer: NSObject, MTKViewDelegate {
         // monitors first (more-negative z), so a closer one covers a farther one.
         // Ties (equal depth): lower lastSelectedTick first, so the most-recently
         // selected monitor draws last and sits on top of overlapping peers.
-        let drawOrder = monitors.sorted { a, b in
-            if a.worldPosition.z != b.worldPosition.z {
-                return a.worldPosition.z < b.worldPosition.z
-            }
-            return a.lastSelectedTick < b.lastSelectedTick
+        //
+        // FIX-2 (2026-07-25) — the SORT KEY must be the depth we actually DRAW at.
+        // Beta 5.2y gaze zoom renders each monitor at worldPosition·zoomDepthFactor
+        // (a transient dolly about the eye), so a held zoom made the drawn depth
+        // (effPos.z) diverge from the old sort key (worldPosition.z) → a nearer
+        // monitor could paint behind a farther one. Compute the effective position
+        // ONCE here and reuse it for both the sort and the draw. With zoom idle the
+        // factor is 1, so effPos.z == worldPosition.z and pure-depth ordering is
+        // unchanged from 5.2a. Also: use an epsilon so the tie-break actually fires
+        // for equal distances (raw float `!=` almost never ties).
+        var effPositions: [Int: SIMD3<Float>] = [:]
+        effPositions.reserveCapacity(monitors.count)
+        for m in monitors {
+            effPositions[m.index] = m.worldPosition * zoomDepthFactor(for: m.index)
+        }
+        let drawOrder = Renderer.occlusionSorted(
+            monitors, epsilon: depthEqualEpsilon,
+            effectiveZ: { effPositions[$0.index]!.z },
+            tick: { $0.lastSelectedTick })
+
+        // FIX-2 regression guard — occlusion has now needed fixing twice, and with
+        // no depth buffer a stale/mismatched sort key shows up directly as wrong
+        // layering. Log the resolved order (far→near; the RIGHTMOST paints on top)
+        // whenever it changes, annotated with the effective drawn distance, the
+        // stored distance, the zoom factor (1 = idle), and the selection tick — so
+        // a third regression, or a diverging sort key, is visible in the log.
+        let drawSig = drawOrder.map { m -> String in
+            let effDist = -effPositions[m.index]!.z
+            return String(format: "%d@%.3fm(store %.3f,zf %.2f,t %d)", m.index,
+                          effDist, -m.worldPosition.z,
+                          zoomDepthFactor(for: m.index), m.lastSelectedTick)
+        }.joined(separator: " < ")
+        if drawSig != lastLoggedDrawSig {
+            lastLoggedDrawSig = drawSig
+            poc4jLog("occlusion", "draw order far→near (rightmost on top): \(drawSig)")
         }
 
         for eye in eyes {
@@ -1247,8 +1333,9 @@ class Renderer: NSObject, MTKViewDelegate {
                 // the eye (worldPosition·k) THIS FRAME ONLY. k<1 = nearer/larger,
                 // and scaling about the eye keeps its viewing direction fixed so
                 // it grows in place around where you're looking. worldPosition is
-                // never mutated — release restores the layout exactly.
-                let effPos = m.worldPosition * zoomDepthFactor(for: m.index)
+                // never mutated — release restores the layout exactly. FIX-2:
+                // reuse the SAME effective position the draw-order sort keyed off.
+                let effPos = effPositions[m.index]!
                 // POC 4J-3c: in yaw-only mode, additionally pitch each panel to face
                 // the eye vertically by its height (level = flat, higher/lower tilt
                 // toward you). Full-billboard already faces the eye on all axes.
@@ -1349,6 +1436,34 @@ class Renderer: NSObject, MTKViewDelegate {
                     * scaleMatrix(lw, lh, 1)
                 drawQuad(encoder: encoder, mvp: vp * model, texture: t,
                          tint: SIMD4<Float>(1, 1, 1, toastAlpha))
+            }
+
+            // FIX-2 follow-up — head-locked centre notice (distance readout
+            // "N:X.Xm" / ⌘⌥R recenter status), dead-centre in the lenses (HEAD-LOCKED
+            // via headRotation, like the "Adjusting…" caption, so it stays centred
+            // wherever the user looks — not billboarded to the wall like the toast).
+            // Multi-line: split on "\n" and stack the lines vertically-centred, each
+            // width-clamped, so a long caption (recenter) wraps to fit the FoV
+            // instead of overflowing. A single-line notice lands dead-centre.
+            if centerNoticeAlpha > 0 {
+                let lines = centerNoticeText.components(separatedBy: "\n")
+                let lineH: Float = 0.10
+                let gap: Float = 0.035
+                let maxW: Float = 1.4
+                let count = lines.count
+                let totalH = Float(count) * lineH + Float(max(0, count - 1)) * gap
+                for (i, line) in lines.enumerated() {
+                    guard let t = textFactory.texture(for: line, fontSize: 96) else { continue }
+                    let ratio = Float(t.width) / Float(t.height)
+                    var lh = lineH
+                    var lw = lineH * ratio
+                    if lw > maxW { lw = maxW; lh = maxW / ratio }
+                    let y = totalH / 2 - lineH / 2 - Float(i) * (lineH + gap)
+                    let model = headRotation * translationMatrix(SIMD3(0, y, -1.4))
+                        * scaleMatrix(lw, lh, 1)
+                    drawQuad(encoder: encoder, mvp: vp * model, texture: t,
+                             tint: SIMD4<Float>(1, 1, 1, centerNoticeAlpha))
+                }
             }
 
             // "Adjusting resolution…" wait cover (POC 4J-3e) — a HEAD-LOCKED
