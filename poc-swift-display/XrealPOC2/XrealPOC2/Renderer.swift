@@ -552,13 +552,13 @@ class Renderer: NSObject, MTKViewDelegate {
     func zoomPinch(magnification: Double) {
         if magnification > 0 {
             zoomPinchActiveUntil = CACurrentMediaTime() + zoomPinchHold
-            poc4jLog("zoom", String(format: "pinch open %.3f", magnification))
+            Log.info(.tracking, tag: "zoom", String(format: "pinch open %.3f", magnification))
         } else if magnification < 0 {
             zoomResetting = true
             zoomToggleActive = false
             zoomPinchActiveUntil = 0
             zoomKeyDown = false
-            poc4jLog("zoom", String(format: "pinch close %.3f — release", magnification))
+            Log.info(.tracking, tag: "zoom", String(format: "pinch close %.3f — release", magnification))
         }
     }
 
@@ -571,8 +571,8 @@ class Renderer: NSObject, MTKViewDelegate {
     /// forever and spamming the log.
     func zoomKeyHold(_ down: Bool) {
         let rising = down && !zoomKeyDown
-        if rising { poc4jLog("zoom", "key-hold engage") }
-        if !down && zoomKeyDown { poc4jLog("zoom", "key-hold release") }
+        if rising { Log.info(.tracking, tag: "zoom", "key-hold engage") }
+        if !down && zoomKeyDown { Log.info(.tracking, tag: "zoom", "key-hold release") }
         zoomKeyDown = down
         if rising { zoomResetting = false }   // a fresh press cancels a reset-in-progress → keep growing
     }
@@ -584,7 +584,7 @@ class Renderer: NSObject, MTKViewDelegate {
         zoomKeyDown = false
         zoomPinchActiveUntil = 0
         showToast("Zoom released")
-        poc4jLog("zoom", "reset")
+        Log.info(.tracking, tag: "zoom", "reset")
     }
 
     /// Which monitor is the head pointing at right now? (drift-free: uses only
@@ -621,13 +621,13 @@ class Renderer: NSObject, MTKViewDelegate {
         // Rising edge with no zoom in progress → capture what we're looking at.
         if rising && zoomProgress <= 0.001 {
             zoomTargetIndex = gazeTargetIndex(headRotation: headRotation)
-            poc4jLog("zoom", "engage — target monitor \(zoomTargetIndex.map(String.init) ?? "none")")
+            Log.info(.tracking, tag: "zoom", "engage — target monitor \(zoomTargetIndex.map(String.init) ?? "none")")
         }
 
         // fixedToggle: a rising edge flips the hands-free latch.
         if zoomMode == .fixedToggle && rising {
             zoomToggleActive.toggle()
-            poc4jLog("zoom", "toggle → \(zoomToggleActive ? "on" : "off")")
+            Log.info(.tracking, tag: "zoom", "toggle → \(zoomToggleActive ? "on" : "off")")
         }
         zoomWasEngaged = engaged
 
@@ -950,7 +950,7 @@ class Renderer: NSObject, MTKViewDelegate {
         recenterRequestedAt = CACurrentMediaTime()
         selectionShownAt = CACurrentMediaTime()   // flash the anchor monitor now
         showCenterNotice("Recentering Monitor \(selectedIndex)\nhold still…")
-        poc4jLog("recenter", "requested — anchor = monitor \(selectedIndex), " +
+        Log.info(.tracking, tag: "recenter", "requested — anchor = monitor \(selectedIndex), " +
             "waiting for a still moment (timeout \(recenterTimeout)s)")
     }
 
@@ -1090,7 +1090,7 @@ class Renderer: NSObject, MTKViewDelegate {
     func draw(in view: MTKView) {
         frameCount += 1
         if frameCount % 60 == 1 {
-            pocPrint("[draw] frame=\(frameCount) monitors=\(monitors.count) sel=\(selectedIndex) imu=\(imu != nil ? "set" : "nil") ref=\(referenceQuaternion != nil ? "captured" : "nil")")
+            Log.debug(.tracking, tag: "draw", "frame=\(frameCount) monitors=\(monitors.count) sel=\(selectedIndex) imu=\(imu != nil ? "set" : "nil") ref=\(referenceQuaternion != nil ? "captured" : "nil")")
         }
         var headRotation = matrix_identity_float4x4
         var billboardRotation = matrix_identity_float4x4
@@ -1144,7 +1144,7 @@ class Renderer: NSObject, MTKViewDelegate {
                     if stabilityBuffer.count == stabilityBufferCapacity {
                         let spread = maxPairwiseAxisAngle(stabilityBuffer)
                         if lastSampleFrame % (stabilitySampleStride * 20) < stabilitySampleStride {
-                            pocPrint(String(format: "[stability] spread=%.2f° (need <%.2f°)",
+                            Log.debug(.tracking, tag: "stability", String(format: "spread=%.2f° (need <%.2f°)",
                                             spread * 180.0 / .pi,
                                             stabilityAngleThreshold * 180.0 / .pi))
                         }
@@ -1159,8 +1159,21 @@ class Renderer: NSObject, MTKViewDelegate {
                         referenceQuaternion = predicted
                         pendingRecenter = false
                         let elapsed = CFAbsoluteTimeGetCurrent() - (calibrationStartTime ?? 0)
-                        let label = isFirstCapture ? "Calibration complete" : "Recentered"
-                        print(String(format: "%@ after %.1f s — reference captured", label, elapsed))
+                        // Beta 5.0a Task W — log the latched reference quaternion and
+                        // WHICH path fired: the strict stability gate, or the 2.5 s
+                        // recenterTimeout escape hatch. Covers BOTH the first (initial
+                        // calibration) capture and user recenters. This is the line
+                        // that will confirm or kill the 07-25 hypothesis — glasses
+                        // resting motionless face-down on a table pass the stability
+                        // gate instantly and latch a face-down pose as the head
+                        // reference. INSTRUMENTATION ONLY; no behaviour change.
+                        let captureCause = recenterTimedOut ? "recenterTimeout(2.5s escape)"
+                                                            : "stability gate"
+                        Log.info(.tracking, tag: "reference", String(format:
+                            "%@ latched after %.1fs via %@ — referenceQuaternion=" +
+                            "[r %+.4f, x %+.4f, y %+.4f, z %+.4f]",
+                            isFirstCapture ? "FIRST capture" : "recenter", elapsed, captureCause,
+                            predicted.real, predicted.imag.x, predicted.imag.y, predicted.imag.z))
                         if isFirstCapture {
                             // POC 4J-3g — the INITIAL run reuses the EXACT recenter flow
                             // that works on ⌘⌥R (immediate snap + refine), instead of a
@@ -1179,7 +1192,7 @@ class Renderer: NSObject, MTKViewDelegate {
                             centerSelectedMonitorInFOV(predicted)
                             selectionShownAt = CACurrentMediaTime()
                             showCenterNotice("Recentered")
-                            poc4jLog("recenter", String(format: "captured after %.1fs (%@) — " +
+                            Log.info(.tracking, tag: "recenter", String(format: "captured after %.1fs (%@) — " +
                                 "selected monitor %d centred", elapsed,
                                 recenterTimedOut ? "timeout" : "still", selectedIndex))
                         }
@@ -1320,7 +1333,7 @@ class Renderer: NSObject, MTKViewDelegate {
         }.joined(separator: " < ")
         if drawSig != lastLoggedDrawSig {
             lastLoggedDrawSig = drawSig
-            poc4jLog("occlusion", "draw order far→near (rightmost on top): \(drawSig)")
+            Log.debug(.tracking, tag: "occlusion", "draw order far→near (rightmost on top): \(drawSig)")
         }
 
         for eye in eyes {

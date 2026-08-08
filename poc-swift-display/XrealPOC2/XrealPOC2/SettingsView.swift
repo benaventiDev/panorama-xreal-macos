@@ -379,10 +379,20 @@ private struct AboutTab: View {
                                value: model.attached ? String(format: "%.0f fps", model.renderFPS) : "—")
             }
             Section("Diagnostics") {
-                Button("Reveal Log in Finder") { model.revealLog() }
-                Text("Live render + capture timing (AV-6 cadence, capture fps) is written to \(model.logPath).")
+                Picker("Log Level", selection: Binding(
+                    get: { model.logLevel },
+                    set: { model.setLogLevel($0) })) {
+                    ForEach(LogLevel.allCases, id: \.self) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+                Text("Verbosity for the log file and Console.app. Debug is everything " +
+                     "(per-frame draw/capture/IMU); Info is the default day-to-day level. " +
+                     "The choice persists across launches.")
                     .font(.caption).foregroundStyle(.secondary)
-                Text("Capture-resolution quality toggle is deferred to POC 4J-4.")
+                Button("Reveal Log in Finder") { model.revealLog() }
+                Text("Timestamped log (topology / mirror / capture / attach / tracking / " +
+                     "config / system) is written to \(model.logPath).")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Setup") {

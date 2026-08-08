@@ -11,91 +11,13 @@ import ServiceManagement
 import SwiftUI
 import simd
 
-// All POC log lines route through pocLog so we can see ordering and timing
-// when the user wears the lenses and reproduces the issue. POC 4F's
-// "POC4F[t=...]" prefix is preserved for the pieces of the state machine
-// that survive into POC 4H (IMU init/retry, SBS engage). POC 4H-specific
-// lines use poc4hLog with a tag (capture / capture-fail / reconfig / mode /
-// enum / attach / timing) so they're easy to filter out from the noisy
-// per-frame [draw]/[capture] logs.
-let pocLogStart = CFAbsoluteTimeGetCurrent()
-
-// Mirror every POC log line to /tmp/XrealPOC2.log (truncated at each
-// launch) so the log can be read from outside Xcode — the wear-test
-// assistant tails this file instead of asking the user to paste the
-// Xcode console. Writes are serialized with a lock (pocLog is called
-// from background queues too).
-private let pocLogFileLock = NSLock()
-private let pocLogFileHandle: FileHandle? = {
-    let path = "/tmp/XrealPOC2.log"
-    FileManager.default.createFile(atPath: path, contents: nil)
-    return FileHandle(forWritingAtPath: path)
-}()
-
-// FIX-1 hang fix (observed 2026-07-06): with Xcode's log redirection,
-// stdout is a pipe — when Xcode stops draining it during a display
-// transition, an unbuffered print() blocks forever and froze the main
-// thread mid-reconfig (sampled: __write_nocancel under LogRedirectWrite,
-// 3+ minutes). Print on a serial background queue so a stalled console
-// can only delay console output, never the app. The file write stays
-// synchronous so /tmp/XrealPOC2.log is always current, even at a crash.
-private let pocLogStdoutQueue = DispatchQueue(label: "poc.log.stdout", qos: .utility)
-
-private func pocEmit(_ line: String) {
-    if let handle = pocLogFileHandle,
-       let data = (line + "\n").data(using: .utf8) {
-        pocLogFileLock.lock()
-        handle.write(data)
-        pocLogFileLock.unlock()
-    }
-    pocLogStdoutQueue.async {
-        print(line)
-    }
-}
-
-/// Async stdout-only print for periodic heartbeat logs ([draw], [capture],
-/// pollIMU, [stability]) that don't belong in /tmp/XrealPOC2.log. Same
-/// rationale as pocEmit: a synchronous print can block its thread when
-/// Xcode's console pipe stops draining.
-func pocPrint(_ line: String) {
-    pocLogStdoutQueue.async {
-        print(line)
-    }
-}
-
-func pocLog(_ message: String) {
-    let dt = CFAbsoluteTimeGetCurrent() - pocLogStart
-    pocEmit(String(format: "POC4F[t=%7.3fs] %@", dt, message))
-}
-
-func poc4hLog(_ tag: String, _ message: String) {
-    let dt = CFAbsoluteTimeGetCurrent() - pocLogStart
-    pocEmit(String(format: "POC4H[t=%7.3fs][%@] %@", dt, tag, message))
-}
-
-func fix1Log(_ message: String) {
-    let dt = CFAbsoluteTimeGetCurrent() - pocLogStart
-    pocEmit(String(format: "FIX1[t=%7.3fs] %@", dt, message))
-}
-
-func av6Log(_ tag: String, _ message: String) {
-    let dt = CFAbsoluteTimeGetCurrent() - pocLogStart
-    pocEmit(String(format: "AV6[t=%7.3fs][%@] %@", dt, tag, message))
-}
-
-/// POC 4I mirror-architecture lines. Tags: topology / mirror / capture /
-/// attach / teardown / pace — filterable like the poc4hLog tags.
-func poc4iLog(_ tag: String, _ message: String) {
-    let dt = CFAbsoluteTimeGetCurrent() - pocLogStart
-    pocEmit(String(format: "POC4I[t=%7.3fs][%@] %@", dt, tag, message))
-}
-
-/// POC 4J-1 daily-driver-usability lines. Tags: tap (event-tap lifecycle) /
-/// confine (cursor confinement) / hotkey (global hotkeys).
-func poc4jLog(_ tag: String, _ message: String) {
-    let dt = CFAbsoluteTimeGetCurrent() - pocLogStart
-    pocEmit(String(format: "POC4J[t=%7.3fs][%@] %@", dt, tag, message))
-}
+// Beta 5.0a — all logging now routes through the unified `Log` wrapper
+// (see Log.swift): `Log.debug/info/warn/error(.category, tag:, message)`.
+// This replaces the old poc4jLog / poc4iLog / poc4hLog / pocLog / fix1Log /
+// av6Log / pocEmit / pocPrint family. The legacy prefixes (POC4F/H/I/J,
+// FIX1, AV6) now map onto categories — see the migration table in
+// BETA50A_NOTES.md. The FIX-1 never-block rule is preserved: the file sink
+// is a serial async queue in Log.swift, and nothing writes stdout directly.
 
 /// Render CGDisplayChangeSummaryFlags as a pipe-separated string so the
 /// console makes it obvious which kind of event fired (.addFlag is the
@@ -124,7 +46,7 @@ private func displayReconfigCallback(
     flags: CGDisplayChangeSummaryFlags,
     userInfo: UnsafeMutableRawPointer?
 ) {
-    poc4hLog("reconfig", "callback display=\(display) flags=[\(describeFlags(flags))]")
+    Log.info(.topology, tag: "reconfig", "callback display=\(display) flags=[\(describeFlags(flags))]")
     DispatchQueue.main.async {
         (NSApp.delegate as? AppDelegate)?.handleDisplayReconfiguration(
             display: display, flags: flags
@@ -412,6 +334,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // it self-recovers. Started when the render window is built, stopped on teardown.
     private var renderWindowGuardTimer: Timer?
     private var activeSpaceObserver: NSObjectProtocol?
+    // Beta 5.0a Task W — sleep/wake observer tokens. Both open wake-path bugs
+    // are "broke after being idle overnight," so these lines (with wall-clock
+    // timestamps) are what let the next session line a failure up against a
+    // real sleep/wake event.
+    private var powerObservers: [NSObjectProtocol] = []
 
     // POC 4J-2b: true while OUR own display-origin transaction (park / restore)
     // is settling. CGCompleteDisplayConfiguration emits .moved events for the
@@ -487,11 +414,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Beta 5.0a — bring up the logger FIRST: restore the persisted verbosity
+        // (or the build default — debug in Debug, info in Release, Task C), open
+        // the file sink, and write the dated header. Everything below is then
+        // captured to the file with wall-clock timestamps.
+        Log.bootstrap()
         // Diagnostic: disable stdout buffering so prints flush immediately.
         // When Xcode runs the app, stdout can be block-buffered, hiding
         // streaming output behind a multi-KB flush threshold.
         setbuf(stdout, nil)
-        pocLog("applicationDidFinishLaunching")
+        Log.info(.system, "applicationDidFinishLaunching")
 
         // POC 4J-3a: the command layer — every input surface (global hotkeys,
         // in-app keys, menu-bar items) dispatches into this one place.
@@ -547,6 +479,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // attach state machine changes (see refreshMenuState()).
         menuBar = MenuBarController(commands: commands, app: self)
 
+        // Beta 5.0a Task W — instrument the wake path (info level, timestamped).
+        registerPowerNotifications()
+
         // POC 4J-2: load the saved arrangement (or fall back to a default
         // side-by-side layout) BEFORE attach so the virtual-display count and
         // per-monitor resolutions are known when creation begins. The count is
@@ -566,7 +501,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             : min(maxMonitors, max(1, loaded?.monitorCount ?? defaultMonitorCount))
         targetMonitorCount = count
         arrangement = normalizedArrangement(loaded, count: count)
-        poc4jLog("config", "target monitor count = \(targetMonitorCount) " +
+        Log.info(.config, "target monitor count = \(targetMonitorCount) " +
             "(firstRun=\(isFirstRun) restoreOnConnect=\(restoreOnConnect))")
         pendingFirstRun = isFirstRun
 
@@ -609,7 +544,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // ms after the HID command is issued). The initial sweep below
         // covers the case where the glasses were already in SBS at launch.
         CGDisplayRegisterReconfigurationCallback(displayReconfigCallback, nil)
-        pocLog("registered display reconfig callback")
+        Log.info(.attach, "registered display reconfig callback")
         attachToGlasses()
 
         // POC 4J-3b (Task 3) — show onboarding after everything else is wired.
@@ -641,7 +576,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guardianInFlight = false
         let fixed = normalizeDisplayConfigurationIfNeeded()
-        poc4iLog("teardown", "final normalization pass ran (submittedFix=\(fixed)) — exiting")
+        Log.info(.attach, tag: "teardown", "final normalization pass ran (submittedFix=\(fixed)) — exiting")
     }
 
     // MARK: - Screen capture (POC 4B, retargeted at the content virtual in 4I)
@@ -667,7 +602,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// an 8K stream). A mirror source that's gone offline auto-reverts to own.
     private func startCapture(for m: ContentMonitor) {
         guard let renderer = currentGameViewController?.renderer else {
-            poc4iLog("capture", "skipped — renderer not available")
+            Log.info(.capture, "skipped — renderer not available")
             return
         }
         let index = m.index
@@ -677,7 +612,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         switch m.source {
         case .own:
             guard let vd = m.virtualDisplay else {
-                poc4iLog("capture", "[Monitor \(index)] skipped — own monitor has no virtual display yet")
+                Log.info(.capture, "[Monitor \(index)] skipped — own monitor has no virtual display yet")
                 return
             }
             label = "Monitor \(index)"
@@ -692,14 +627,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let (wPts, hPts) = physicalPoints(forIndex: index)
             if max(wPts, hPts) * contentCaptureScale > maxCaptureBackingDimension {
                 scale = 1
-                poc4iLog("capture", "[Monitor \(index)] large display \(wPts)×\(hPts) pts — " +
+                Log.info(.capture, "[Monitor \(index)] large display \(wPts)×\(hPts) pts — " +
                     "capturing at 1× (2× backing would exceed \(maxCaptureBackingDimension) px)")
             } else {
                 scale = contentCaptureScale
             }
         case .mirror(let fp):
             guard let realID = resolveFingerprint(fp) else {
-                poc4iLog("capture", "[Monitor \(index)] mirror source " +
+                Log.info(.capture, "[Monitor \(index)] mirror source " +
                     "(vendor=\(fp.vendor) model=\(fp.model)) not online — reverting to own")
                 revertMonitorToOwn(index: index, reason: "mirror source offline at capture")
                 return
@@ -721,7 +656,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     guard self.coverEndMonitorIndex == index else { return }
                     self.coverEndMonitorIndex = nil
                     self.activeRenderer?.hideAdjustingResolution()
-                    poc4jLog("config", "monitor #\(index) first frame after resolution rebuild — ending wait cover")
+                    Log.info(.config, "monitor #\(index) first frame after resolution rebuild — ending wait cover")
                 }
             }
             renderer.attachCapture(capture, toMonitorIndex: index)
@@ -733,12 +668,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     try await capture.start(contentDisplayID: displayID,
                                             captureScale: scale, label: label)
                 } catch {
-                    poc4iLog("capture", "[\(label)] SCK start FAILED: \(error.localizedDescription)")
+                    Log.info(.capture, "[\(label)] SCK start FAILED: \(error.localizedDescription)")
                 }
             }
-            poc4iLog("capture", "[\(label)] SCK start dispatched — target display id=\(displayID) scale=\(scale)")
+            Log.info(.capture, "[\(label)] SCK start dispatched — target display id=\(displayID) scale=\(scale)")
         } catch {
-            poc4iLog("capture", "[\(label)] SCK init FAILED: \(error.localizedDescription)")
+            Log.info(.capture, "[\(label)] SCK init FAILED: \(error.localizedDescription)")
         }
     }
 
@@ -814,7 +749,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         renderer.selectMonitor(1)
         renderer.onArrangementChanged = { [weak self] in self?.scheduleArrangementSave() }
         rendererConfigured = true
-        poc4jLog("config", "renderer configured with \(specs.count) monitor(s), " +
+        Log.info(.config, "renderer configured with \(specs.count) monitor(s), " +
             "billboard=\(arrangement.billboardYawOnly ? "yawOnly" : "full")")
     }
 
@@ -902,14 +837,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// display side by a few hundred ms on plug-in.
     private func tryInitializeIMU() {
         guard imu == nil else {
-            pocLog("tryInit: skipped (imu already initialized)")
+            Log.info(.attach, "tryInit: skipped (imu already initialized)")
             return
         }
         guard !imuInitInFlight else {
-            pocLog("tryInit: skipped (init already in flight)")
+            Log.info(.attach, "tryInit: skipped (init already in flight)")
             return
         }
-        pocLog("tryInit: dispatching XrealIMU() to ffi thread (attempt #\(imuRetryCount + 1))")
+        Log.info(.attach, "tryInit: dispatching XrealIMU() to ffi thread (attempt #\(imuRetryCount + 1))")
         imuInitInFlight = true
         ffiThread.async { [weak self] in
             let initStart = CFAbsoluteTimeGetCurrent()
@@ -918,7 +853,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 newIMU = try XrealIMU()
             } catch {
                 let dt = CFAbsoluteTimeGetCurrent() - initStart
-                pocLog(String(format: "tryInit: XrealIMU() FAILED after %.3fs — error=\(error)", dt))
+                Log.info(.attach, String(format: "tryInit: XrealIMU() FAILED after %.3fs — error=\(error)", dt))
                 DispatchQueue.main.async {
                     self?.imuInitInFlight = false
                     self?.scheduleIMURetry()
@@ -926,7 +861,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             let initDt = CFAbsoluteTimeGetCurrent() - initStart
-            pocLog(String(format: "tryInit: XrealIMU() succeeded in %.3fs", initDt))
+            Log.info(.attach, String(format: "tryInit: XrealIMU() succeeded in %.3fs", initDt))
 
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -935,9 +870,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.startIMUPolling()
                 if let vc = self.currentGameViewController {
                     vc.renderer?.imu = newIMU
-                    pocLog("tryInit: published IMU on main, wired into renderer")
+                    Log.info(.attach, "tryInit: published IMU on main, wired into renderer")
                 } else {
-                    pocLog("tryInit: published IMU on main (no renderer view yet)")
+                    Log.info(.attach, "tryInit: published IMU on main (no renderer view yet)")
                 }
                 self.imuInitInFlight = false
                 self.imuRetryCount = 0
@@ -955,11 +890,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func scheduleIMURetry() {
         guard imu == nil else { return }
         guard imuRetryCount < imuRetryMax else {
-            pocLog("tryInit: retry budget exhausted (\(imuRetryCount) attempts) — giving up until next reconfig event")
+            Log.info(.attach, "tryInit: retry budget exhausted (\(imuRetryCount) attempts) — giving up until next reconfig event")
             return
         }
         imuRetryCount += 1
-        pocLog("tryInit: scheduling retry #\(imuRetryCount) in \(imuRetryInterval)s")
+        Log.info(.attach, "tryInit: scheduling retry #\(imuRetryCount) in \(imuRetryInterval)s")
         DispatchQueue.main.asyncAfter(deadline: .now() + imuRetryInterval) { [weak self] in
             guard let self = self, self.imu == nil else { return }
             self.tryInitializeIMU()
@@ -971,24 +906,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// of reconfig events doesn't fire it repeatedly.
     private func engageSBSIfReady() {
         guard !sbsEngaged else {
-            pocLog("engageSBS: skipped (already engaged this session)")
+            Log.info(.attach, "engageSBS: skipped (already engaged this session)")
             return
         }
         guard let imu = imu else {
-            pocLog("engageSBS: deferred (IMU not yet initialized) — will retry when IMU comes up")
+            Log.info(.attach, "engageSBS: deferred (IMU not yet initialized) — will retry when IMU comes up")
             return
         }
         sbsEngaged = true
-        pocLog("engageSBS: dispatching xreal_set_display_mode(SBS) to background")
+        Log.info(.attach, "engageSBS: dispatching xreal_set_display_mode(SBS) to background")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let start = CFAbsoluteTimeGetCurrent()
             do {
                 try imu.setDisplayMode(.modeSBS3D)
                 let dt = CFAbsoluteTimeGetCurrent() - start
-                pocLog(String(format: "engageSBS: returned OK in %.3fs (OLED will switch in ~500-1500ms)", dt))
+                Log.info(.attach, String(format: "engageSBS: returned OK in %.3fs (OLED will switch in ~500-1500ms)", dt))
             } catch {
                 let dt = CFAbsoluteTimeGetCurrent() - start
-                pocLog(String(format: "engageSBS: FAILED after %.3fs — error=\(error)", dt))
+                Log.info(.attach, String(format: "engageSBS: FAILED after %.3fs — error=\(error)", dt))
                 DispatchQueue.main.async { self?.sbsEngaged = false }
             }
         }
@@ -1013,7 +948,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Setting `self.imu = nil` triggers XrealIMU.deinit, which calls
     /// xreal_shutdown — idempotent per the Rust header.
     private func teardownIMU() {
-        pocLog("teardownIMU: invoked (imu was \(imu != nil ? "set" : "nil"))")
+        Log.info(.attach, "teardownIMU: invoked (imu was \(imu != nil ? "set" : "nil"))")
         pollTimer?.invalidate()
         pollTimer = nil
         imu = nil
@@ -1039,12 +974,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if let w = w {
                 line += String(format: " \u{03C9}=[%+.3f, %+.3f, %+.3f]", w.x, w.y, w.z)
             }
-            pocPrint(line)
+            Log.debug(.tracking, tag: "imu", line)
         } else {
             // Diagnostic: surface when latestQuaternion() returns nil (rc=-4).
             // Per xreal_imu.h, -4 means "no samples received yet" and should be
             // transient. Persistent nils indicate the IMU thread stalled.
-            pocPrint(String(format: "t=%.1fs q=nil (rc=-4 no fresh sample)", t))
+            Log.debug(.tracking, tag: "imu", String(format: "t=%.1fs q=nil (rc=-4 no fresh sample)", t))
         }
     }
 
@@ -1066,13 +1001,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var count: UInt32 = 0
         var rc = CGGetOnlineDisplayList(0, nil, &count)
         guard rc == .success, count > 0 else {
-            pocLog("CGGetOnlineDisplayList (count) failed rc=\(rc.rawValue) count=\(count)")
+            Log.info(.attach, "CGGetOnlineDisplayList (count) failed rc=\(rc.rawValue) count=\(count)")
             return []
         }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         rc = CGGetOnlineDisplayList(count, &ids, &count)
         guard rc == .success else {
-            pocLog("CGGetOnlineDisplayList (fill) failed rc=\(rc.rawValue)")
+            Log.info(.attach, "CGGetOnlineDisplayList (fill) failed rc=\(rc.rawValue)")
             return []
         }
         return ids.prefix(Int(count)).map { id in
@@ -1094,7 +1029,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func findGlassesCGDisplay() -> GlassesCGInfo? {
         let displays = enumerateCGDisplays()
         for d in displays {
-            pocLog("CG display id=\(d.id) \(d.width)x\(d.height) active=\(d.isActive)")
+            Log.info(.attach, "CG display id=\(d.id) \(d.width)x\(d.height) active=\(d.isActive)")
         }
         return displays.first { isGlassesDisplay($0.id) }
     }
@@ -1184,7 +1119,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 uuid = "(nil)"
             }
-            fix1Log("[inventory:\(context)] id=\(id) uuid=\(uuid) " +
+            Log.info(.topology, tag: "guardian", "[inventory:\(context)] id=\(id) uuid=\(uuid) " +
                 "vendor=\(CGDisplayVendorNumber(id)) model=\(CGDisplayModelNumber(id)) " +
                 "serial=\(CGDisplaySerialNumber(id)) " +
                 "\(CGDisplayPixelsWide(id))x\(CGDisplayPixelsHigh(id)) " +
@@ -1225,7 +1160,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// still settling.
     private func normalizeDisplayConfigurationIfNeeded() -> Bool {
         guard !guardianInFlight else {
-            fix1Log("guardian: own change still settling — deferring attach to re-check")
+            Log.info(.topology, tag: "guardian", "guardian: own change still settling — deferring attach to re-check")
             return true
         }
 
@@ -1299,20 +1234,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Snapshot the scrambled state BEFORE fixing it — this is the
         // Step 1 evidence of what macOS restored on this plug-in.
         logDisplayInventory(context: "pre-normalize")
-        fix1Log("guardian: fixing — mirrorSlaves=\(mirrorSlaves.map(\.id)) " +
+        Log.info(.topology, tag: "guardian", "guardian: fixing — mirrorSlaves=\(mirrorSlaves.map(\.id)) " +
             "staleModes=\(staleModes.map(\.display.id)) " +
             "mainIsWrong=\(mainIsWrong) glassesIsMain=\(glassesIsMain) " +
             "glassesID=\(glasses.map { String($0.id) } ?? "unidentified")")
 
         var configRef: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
-            fix1Log("guardian: CGBeginDisplayConfiguration FAILED — leaving arrangement as-is")
+            Log.info(.topology, tag: "guardian", "guardian: CGBeginDisplayConfiguration FAILED — leaving arrangement as-is")
             return false
         }
 
         for slave in mirrorSlaves {
             let rc = CGConfigureDisplayMirrorOfDisplay(config, slave.id, kCGNullDirectDisplay)
-            fix1Log("guardian: un-mirror id=\(slave.id) rc=\(rc.rawValue)")
+            Log.info(.topology, tag: "guardian", "guardian: un-mirror id=\(slave.id) rc=\(rc.rawValue)")
             // Breaking the mirror does not restore the slave's own video
             // mode — it stays in the master's mode (the Samsung was left
             // at the glasses' 3840×1080 after un-mirroring, 2026-07-06).
@@ -1320,7 +1255,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // glasses: their mode is EDID/SBS-controlled, not ours to set.
             if !isGlassesDisplay(slave.id), let def = defaultDisplayMode(for: slave.id) {
                 let rcMode = CGConfigureDisplayWithDisplayMode(config, slave.id, def, nil)
-                fix1Log("guardian: restore default mode id=\(slave.id) " +
+                Log.info(.topology, tag: "guardian", "guardian: restore default mode id=\(slave.id) " +
                     "-> \(def.pixelWidth)x\(def.pixelHeight)@\(def.refreshRate) rc=\(rcMode.rawValue)")
             }
         }
@@ -1329,7 +1264,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // (e.g. the state persisted from before this app launch).
         for (stale, def) in staleModes where !mirrorSlaves.contains(where: { $0.id == stale.id }) {
             let rc = CGConfigureDisplayWithDisplayMode(config, stale.id, def, nil)
-            fix1Log("guardian: reset stale mirror-mode id=\(stale.id) " +
+            Log.info(.topology, tag: "guardian", "guardian: reset stale mirror-mode id=\(stale.id) " +
                 "-> \(def.pixelWidth)x\(def.pixelHeight)@\(def.refreshRate) rc=\(rc.rawValue)")
         }
 
@@ -1347,41 +1282,41 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             for m in contentMonitors where m.virtualDisplay != nil {
                 let vd = m.virtualDisplay!
                 let rc = CGConfigureDisplayOrigin(config, vd.displayID, x, 0)
-                fix1Log("guardian: zero-real content #\(m.index) -> (\(x),0) rc=\(rc.rawValue) " +
+                Log.info(.topology, tag: "guardian", "guardian: zero-real content #\(m.index) -> (\(x),0) rc=\(rc.rawValue) " +
                     "(attempt \(zeroRealPromoteAttempts)/\(zeroRealPromoteMax))")
                 x += Int32(CGDisplayPixelsWide(vd.displayID))
             }
             if let comp = compositorDisplay {
                 let rcComp = CGConfigureDisplayOrigin(config, comp.displayID, 6000, 4000)
-                fix1Log("guardian: zero-real compositor -> far corner (6000,4000) rc=\(rcComp.rawValue)")
+                Log.info(.topology, tag: "guardian", "guardian: zero-real compositor -> far corner (6000,4000) rc=\(rcComp.rawValue)")
             }
             // If macOS still reverts main to the compositor, stop after a few tries
             // (no livelock). Compositor stays main; the confinement fallback keeps
             // the cursor recoverable until a real display returns.
             if zeroRealPromoteAttempts >= zeroRealPromoteMax {
                 zeroRealPromoteSuspended = true
-                fix1Log("guardian: *** zero-real promotion did not stick after " +
+                Log.info(.topology, tag: "guardian", "guardian: *** zero-real promotion did not stick after " +
                     "\(zeroRealPromoteMax) attempts — SUSPENDING to avoid a livelock. ***")
             }
         } else if mainIsWrong, let intendedMainID {
             // ≥1 real display: restore the intended (remembered/largest) real main.
             let rcMain = CGConfigureDisplayOrigin(config, intendedMainID, 0, 0)
-            fix1Log("guardian: main -> id=\(intendedMainID) (largest/remembered real) rc=\(rcMain.rawValue)")
+            Log.info(.topology, tag: "guardian", "guardian: main -> id=\(intendedMainID) (largest/remembered real) rc=\(rcMain.rawValue)")
             if let glasses, glassesIsMain {
                 // Right of ALL real displays: the sum of their widths is a
                 // guaranteed-clear x even if their exact post-transaction origins
                 // shift (CG places origins as close as possible without overlap).
                 let rightEdge = reals.reduce(Int32(0)) { $0 + Int32($1.width) }
                 let rcGlasses = CGConfigureDisplayOrigin(config, glasses.id, rightEdge, 0)
-                fix1Log("guardian: glasses origin -> (\(rightEdge),0) rc=\(rcGlasses.rawValue)")
+                Log.info(.topology, tag: "guardian", "guardian: glasses origin -> (\(rightEdge),0) rc=\(rcGlasses.rawValue)")
             }
         } else if mainIsWrong {
-            fix1Log("guardian: main is wrong but no intended-main display found — skipping main fix")
+            Log.info(.topology, tag: "guardian", "guardian: main is wrong but no intended-main display found — skipping main fix")
         }
 
         guardianInFlight = true
         let rc = CGCompleteDisplayConfiguration(config, .permanently)
-        fix1Log("guardian: CGCompleteDisplayConfiguration(.permanently) rc=\(rc.rawValue)")
+        Log.info(.topology, tag: "guardian", "guardian: CGCompleteDisplayConfiguration(.permanently) rc=\(rc.rawValue)")
         if rc != .success {
             guardianInFlight = false
             return false
@@ -1393,7 +1328,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + guardianSettleDelay) { [weak self] in
             guard let self = self else { return }
             self.guardianInFlight = false
-            fix1Log("guardian: settle window over — re-checking arrangement")
+            Log.info(.topology, tag: "guardian", "guardian: settle window over — re-checking arrangement")
             self.logDisplayInventory(context: "post-normalize")
             // A guardian fix can shift the global coordinate space (moving
             // main back to (0,0) re-bases every display's bounds), leaving
@@ -1431,10 +1366,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         guard let glasses = findGlassesCGDisplay() else {
-            pocLog("attach: no glasses online (fingerprint 13895/12597) — waiting")
+            Log.info(.attach, "attach: no glasses online (fingerprint 13895/12597) — waiting")
             return
         }
-        pocLog("attach: glasses CG id=\(glasses.id) \(glasses.width)x\(glasses.height) active=\(glasses.isActive)")
+        Log.info(.attach, "attach: glasses CG id=\(glasses.id) \(glasses.width)x\(glasses.height) active=\(glasses.isActive)")
 
         // Step 2: not yet SBS → engage; the EDID-change reconfig event
         // re-enters this function. Gated on compositorDisplay == nil: the
@@ -1444,7 +1379,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // wedge attach here forever (POC 4J-2). By that point SBS is already
         // engaged, so the gate is no longer needed.
         if compositorDisplay == nil && CGDisplayPixelsWide(glasses.id) != 3840 {
-            pocLog("attach: glasses at \(CGDisplayPixelsWide(glasses.id))px — requesting SBS engage")
+            Log.info(.attach, "attach: glasses at \(CGDisplayPixelsWide(glasses.id))px — requesting SBS engage")
             engageSBSIfReady()
             return
         }
@@ -1467,11 +1402,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 widthPoints: 3840, heightPoints: 1080, hiDPI: false,
                 sizeInMillimeters: CGSize(width: 895, height: 252)
             ) else {
-                poc4iLog("topology", "compositor virtual creation FAILED — stopping attach")
+                Log.info(.topology, "compositor virtual creation FAILED — stopping attach")
                 return
             }
             compositorDisplay = vd
-            poc4iLog("topology", "compositor virtual created id=\(vd.displayID) (3840x1080@60 LoDPI)")
+            Log.info(.topology, "compositor virtual created id=\(vd.displayID) (3840x1080@60 LoDPI)")
             advanceTopologyGate(by: 0.6)
             return
         }
@@ -1507,7 +1442,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // Cap at what we have so the flow proceeds to park/mirror with
                 // the monitors that DID come up (SCK-routing / creation limit).
                 // Drop the model that couldn't be created and everything past it.
-                poc4iLog("topology", "content virtual #\(index) creation FAILED — capping at \(index - 1) monitor(s)")
+                Log.info(.topology, "content virtual #\(index) creation FAILED — capping at \(index - 1) monitor(s)")
                 autoreleasepool { contentMonitors.removeAll { $0.index >= index } }
                 if contentMonitors.isEmpty { return }
                 targetMonitorCount = contentMonitors.count
@@ -1515,7 +1450,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             m.virtualDisplay = vd
-            poc4iLog("topology", "content virtual #\(index) created id=\(vd.displayID) " +
+            Log.info(.topology, "content virtual #\(index) created id=\(vd.displayID) " +
                 "(\(wPts)x\(hPts)@60 HiDPI, \(wPts * 2)x\(hPts * 2) backing)")
             advanceTopologyGate(by: 0.6)
             return
@@ -1546,7 +1481,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // own mirror transaction's settle window.
         if mirrorConfigured, let comp = compositorDisplay,
            CGDisplayMirrorsDisplay(glasses.id) != comp.displayID {
-            poc4iLog("mirror", "mirror dissolved externally (glasses mirrors=" +
+            Log.info(.mirror, "mirror dissolved externally (glasses mirrors=" +
                 "\(CGDisplayMirrorsDisplay(glasses.id)), expected \(comp.displayID)) — re-arming")
             mirrorConfigured = false
         }
@@ -1637,7 +1572,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         settings.hiDPI = hiDPI ? 1 : 0
         settings.modes = [CGVirtualDisplayMode(width: widthPoints, height: heightPoints, refreshRate: 60)!]
         guard vd.apply(settings) else {
-            poc4iLog("topology", "\(name): applySettings FAILED")
+            Log.info(.topology, "\(name): applySettings FAILED")
             return nil
         }
         return vd
@@ -1672,7 +1607,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // attach can't loop forever over a bad restore.
         parkAttempts += 1
         if parkAttempts > parkAttemptsMax && hasSavedMacOSOrigins {
-            poc4jLog("config", "*** park failed \(parkAttempts - 1)× with saved desktop " +
+            Log.info(.config, "*** park failed \(parkAttempts - 1)× with saved desktop " +
                 "origins — dropping them and parking fresh ***")
             clearSavedMacOSOrigins()
         }
@@ -1689,7 +1624,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .map { CGDisplayBounds($0.id) }
         var configRef: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
-            poc4iLog("topology", "park: CGBeginDisplayConfiguration FAILED")
+            Log.info(.topology, "park: CGBeginDisplayConfiguration FAILED")
             return false
         }
         // Un-hijack any real monitor 26.5 pulled into mirroring one of our
@@ -1697,7 +1632,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         for d in displays where !ownIDs.contains(d.id) && d.id != glassesID
             && ownIDs.contains(CGDisplayMirrorsDisplay(d.id)) {
             let rc = CGConfigureDisplayMirrorOfDisplay(config, d.id, kCGNullDirectDisplay)
-            poc4iLog("topology", "park: un-hijack id=\(d.id) rc=\(rc.rawValue)")
+            Log.info(.topology, "park: un-hijack id=\(d.id) rc=\(rc.rawValue)")
             if let def = defaultDisplayMode(for: d.id) {
                 _ = CGConfigureDisplayWithDisplayMode(config, d.id, def, nil)
             }
@@ -1731,14 +1666,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if let sx = cfg?.macOSOriginX, let sy = cfg?.macOSOriginY {
                 if originOverlapsReal(x: sx, y: sy, w: Int(w), h: Int(h), realRects: realRects) {
                     // Stale saved origin overlaps a real display — park instead.
-                    poc4iLog("topology", "park: content #\(index) saved desktop origin " +
+                    Log.info(.topology, "park: content #\(index) saved desktop origin " +
                         "(\(sx),\(sy)) overlaps a real display — parking at (\(parkX),0) instead")
                     let rc = CGConfigureDisplayOrigin(config, vd.displayID, parkX, 0)
                     if rc != .success { allOK = false }
                     parkX += w
                 } else {
                     let rc = CGConfigureDisplayOrigin(config, vd.displayID, Int32(sx), Int32(sy))
-                    poc4iLog("topology", "park: content #\(index) id=\(vd.displayID) RESTORE " +
+                    Log.info(.topology, "park: content #\(index) id=\(vd.displayID) RESTORE " +
                         "desktop origin -> (\(sx),\(sy)) rc=\(rc.rawValue)")
                     if rc != .success { allOK = false }
                 }
@@ -1746,7 +1681,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // First appearance — park side-by-side; the post-settle capture
                 // saves where it landed so next launch restores it.
                 let rc = CGConfigureDisplayOrigin(config, vd.displayID, parkX, 0)
-                poc4iLog("topology", "park: content #\(index) id=\(vd.displayID) origin -> (\(parkX),0) rc=\(rc.rawValue)")
+                Log.info(.topology, "park: content #\(index) id=\(vd.displayID) origin -> (\(parkX),0) rc=\(rc.rawValue)")
                 if rc != .success { allOK = false }
                 parkX += w
             }
@@ -1758,14 +1693,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let compX = arrangement.compositorOriginX.map { Int32($0) } ?? parkX
         let compY = arrangement.compositorOriginY.map { Int32($0) } ?? 1440
         let rcComp = CGConfigureDisplayOrigin(config, comp.displayID, compX, compY)
-        poc4iLog("topology", "park: compositor origin -> (\(compX),\(compY)) rc=\(rcComp.rawValue)")
+        Log.info(.topology, "park: compositor origin -> (\(compX),\(compY)) rc=\(rcComp.rawValue)")
         if rcComp != .success { allOK = false }
 
         // Suppress the reconfig callback's user-rearrange capture for the
         // .moved events THIS transaction is about to emit.
         originWriteInFlight = true
         let done = CGCompleteDisplayConfiguration(config, .permanently)
-        poc4iLog("topology", "park: complete(.permanently) rc=\(done.rawValue) allPerDisplayOK=\(allOK)")
+        Log.info(.topology, "park: complete(.permanently) rc=\(done.rawValue) allPerDisplayOK=\(allOK)")
         let ok = done == .success && allOK
         // Clear the latch after the transaction settles; on success also
         // capture where every display ACTUALLY landed (CG may nudge origins to
@@ -1854,7 +1789,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             monitors: monitors, compositorOriginX: cx, compositorOriginY: cy,
             distanceKeepsApparentSize: arrangement.distanceKeepsApparentSize)
         arrangementStore.save(arrangement)
-        poc4jLog("config", "saved macOS desktop origins (\(reason)): " +
+        Log.info(.config, "saved macOS desktop origins (\(reason)): " +
             "\(monitors.map { "#\($0.index)@(\($0.macOSOriginX ?? 0),\($0.macOSOriginY ?? 0))" }) " +
             "comp=(\(cx),\(cy))")
     }
@@ -1872,7 +1807,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // same displays — those must not be read back as user intent.
         guard renderWindow != nil, mirrorConfigured, virtualsParked else { return }
         guard !guardianInFlight, !originWriteInFlight else {
-            poc4jLog("config", "move of own virtual id=\(display) ignored — our own transaction settling")
+            Log.info(.config, "move of own virtual id=\(display) ignored — our own transaction settling")
             return
         }
         captureAndSaveMacOSOrigins(reason: "user rearrange (moved id=\(display))")
@@ -1888,13 +1823,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard let comp = compositorDisplay else { return false }
         var configRef: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
-            poc4iLog("mirror", "CGBeginDisplayConfiguration FAILED")
+            Log.info(.mirror, "CGBeginDisplayConfiguration FAILED")
             return false
         }
         let rc = CGConfigureDisplayMirrorOfDisplay(config, glassesID, comp.displayID)
-        poc4iLog("mirror", "glasses(\(glassesID)) <- compositor(\(comp.displayID)) rc=\(rc.rawValue)")
+        Log.info(.mirror, "glasses(\(glassesID)) <- compositor(\(comp.displayID)) rc=\(rc.rawValue)")
         let done = CGCompleteDisplayConfiguration(config, .forSession)
-        poc4iLog("mirror", "complete(.forSession) rc=\(done.rawValue)")
+        Log.info(.mirror, "complete(.forSession) rc=\(done.rawValue)")
         return done == .success
     }
 
@@ -1921,7 +1856,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard let comp = compositorDisplay else { return }
         let cgBounds = CGDisplayBounds(comp.displayID)
         let bounds = appKitFrame(forCGBounds: cgBounds)
-        poc4iLog("attach", "window on compositor: CG=\(cgBounds) -> AppKit=\(bounds)")
+        Log.info(.attach, "window on compositor: CG=\(cgBounds) -> AppKit=\(bounds)")
         let window = KeyableBorderlessWindow(
             contentRect: bounds,
             styleMask: [.borderless],
@@ -1954,13 +1889,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // 2026-07-01). Re-assert the display bounds after the re-host.
             window.setFrame(bounds, display: true)
         } else {
-            poc4iLog("attach", "WARNING — could not find storyboard GameViewController to re-host; " +
+            Log.info(.attach, "WARNING — could not find storyboard GameViewController to re-host; " +
                                "render window may be empty")
         }
 
         window.makeKeyAndOrderFront(nil)
         renderWindow = window
-        poc4iLog("attach",
+        Log.info(.attach,
             "mirror path LIVE — stereo window on compositor id=\(comp.displayID) frame=\(window.frame)")
 
         // POC 4J-1: the compositor is now live and rendered onto — arm cursor
@@ -2006,6 +1941,35 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Beta 5.0a Task W — log system and screen sleep/wake at info level so an
+    /// overnight-idle failure can be correlated with the exact sleep/wake time.
+    /// INSTRUMENTATION ONLY — this session does not attempt to fix either
+    /// wake-path bug (the 07-13 sleep/wake unresponsiveness or the 07-25
+    /// reference/recenter observation).
+    private func registerPowerNotifications() {
+        let wsc = NSWorkspace.shared.notificationCenter
+        let events: [(Notification.Name, String)] = [
+            (NSWorkspace.willSleepNotification,     "system will sleep"),
+            (NSWorkspace.didWakeNotification,       "system did wake"),
+            (NSWorkspace.screensDidSleepNotification, "screens did sleep"),
+            (NSWorkspace.screensDidWakeNotification,  "screens did wake"),
+        ]
+        for (name, label) in events {
+            let token = wsc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                let glassesPresent = self.findGlassesCGDisplay() != nil
+                let architectureUp = self.compositorDisplay != nil
+                    || !self.contentMonitors.isEmpty || self.renderWindow != nil
+                Log.info(.system, tag: "power",
+                    "\(label) — glassesPresent=\(glassesPresent) architectureUp=\(architectureUp) " +
+                    "mirrorConfigured=\(self.mirrorConfigured) imuInit=\(self.imu != nil) " +
+                    "sbsEngaged=\(self.sbsEngaged)")
+            }
+            powerObservers.append(token)
+        }
+        Log.info(.system, tag: "power", "sleep/wake instrumentation registered")
+    }
+
     /// Re-assert the stereo render window to the front of the compositor. Idempotent
     /// and cheap. `orderFrontRegardless()` raises z-order without making the window
     /// key — the user's content windows live on the CONTENT monitors, so this never
@@ -2045,7 +2009,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
               let glasses = findGlassesCGDisplay() else { return }
         let current = CGDisplayMirrorsDisplay(glasses.id)
         guard current != comp.displayID else { return }
-        poc4iLog("mirror", "guard: glasses mirror WRONG target (mirrors=\(current), " +
+        Log.info(.mirror, "guard: glasses mirror WRONG target (mirrors=\(current), " +
             "expected compositor \(comp.displayID)) — re-pointing")
         _ = configureGlassesMirror(glassesID: glasses.id)
     }
@@ -2077,7 +2041,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             eventTap.confineFallbackPoint = nil
         }
-        poc4jLog("confine", "forbidden rect (compositor id=\(comp.displayID)) = \(bounds)" +
+        Log.info(.config, tag: "confine", "forbidden rect (compositor id=\(comp.displayID)) = \(bounds)" +
             (zeroRealActive ? " [zero-real: fallback = main centre]" : ""))
     }
 
@@ -2129,7 +2093,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func enterMoveMode() {
         guard !moveModeActive else { return }
         guard mirrorConfigured, renderWindow != nil, let renderer = activeRenderer else {
-            poc4jLog("move", "enter Move Mode ignored — mirror path not live")
+            Log.debug(.tracking, tag: "move", "enter Move Mode ignored — mirror path not live")
             return
         }
         moveModeActive = true
@@ -2140,7 +2104,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // cursor can't wander the desktops behind the AR view while dragging.
         CGAssociateMouseAndMouseCursorPosition(0)
         CGDisplayHideCursor(CGMainDisplayID())
-        poc4jLog("move", "Move Mode ON — monitor \(renderer.selectedIndex) selected, mouse captured")
+        Log.debug(.tracking, tag: "move", "Move Mode ON — monitor \(renderer.selectedIndex) selected, mouse captured")
         refreshMenuState()
     }
 
@@ -2155,7 +2119,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         activeRenderer?.moveModeActive = false
         CGAssociateMouseAndMouseCursorPosition(1)
         CGDisplayShowCursor(CGMainDisplayID())
-        poc4jLog("move", "Move Mode OFF — mouse released")
+        Log.debug(.tracking, tag: "move", "Move Mode OFF — mouse released")
         refreshMenuState()
     }
 
@@ -2167,11 +2131,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// are saved. Capped at maxMonitors; no-op unless the mirror path is live.
     func addMonitor() {
         guard mirrorConfigured, compositorDisplay != nil else {
-            poc4jLog("config", "add monitor ignored — mirror path not live")
+            Log.info(.config, "add monitor ignored — mirror path not live")
             return
         }
         guard contentMonitors.count < maxMonitors else {
-            poc4jLog("config", "add monitor ignored — already at max (\(maxMonitors))")
+            Log.info(.config, "add monitor ignored — already at max (\(maxMonitors))")
             return
         }
         let index = contentMonitors.count + 1
@@ -2194,13 +2158,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 widthPoints: UInt32(wPts), heightPoints: UInt32(hPts), hiDPI: true,
                 sizeInMillimeters: CGSize(width: mmW, height: mmH)
             ) else {
-                poc4jLog("config", "add monitor #\(index) creation FAILED")
+                Log.info(.config, "add monitor #\(index) creation FAILED")
                 return
             }
             monitor.virtualDisplay = vd
-            poc4iLog("topology", "add monitor #\(index) created id=\(vd.displayID)")
+            Log.info(.topology, "add monitor #\(index) created id=\(vd.displayID)")
         } else {
-            poc4iLog("topology", "add monitor #\(index) as mirror source")
+            Log.info(.topology, "add monitor #\(index) as mirror source")
         }
         contentMonitors.append(monitor)
         targetMonitorCount = contentMonitors.count
@@ -2232,7 +2196,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// and persists the smaller count. Never drops below one monitor.
     func removeMonitor() {
         guard contentMonitors.count > 1 else {
-            poc4jLog("config", "remove monitor ignored — at minimum (1)")
+            Log.info(.config, "remove monitor ignored — at minimum (1)")
             return
         }
         let index = contentMonitors.count   // remove the last
@@ -2245,7 +2209,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             m.capture?.stop()
         }
         targetMonitorCount = contentMonitors.count
-        poc4iLog("topology", "removed monitor #\(index) (now \(contentMonitors.count))")
+        Log.info(.topology, "removed monitor #\(index) (now \(contentMonitors.count))")
 
         scheduleArrangementSave()   // rebuilds arrangement at the new count
         updateForbiddenRect()
@@ -2283,7 +2247,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func resolvedSource(forIndex index: Int) -> MonitorSource {
         let source = arrangement.monitors.first { $0.index == index }?.monitorSource ?? .own
         if case .mirror(let fp) = source, resolveFingerprint(fp) == nil {
-            poc4jLog("config", "monitor #\(index) saved mirror source " +
+            Log.info(.config, "monitor #\(index) saved mirror source " +
                 "(vendor=\(fp.vendor) model=\(fp.model)) not online — falling back to own")
             return .own
         }
@@ -2376,14 +2340,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// virtuals and streams are undisturbed.
     func setMonitorSource(index: Int, _ requested: MonitorSource) {
         let reqDesc: String = { if case .mirror(let fp) = requested { return "mirror(v=\(fp.vendor) m=\(fp.model) s=\(fp.serial))" }; return "own" }()
-        poc4jLog("config", "setMonitorSource #\(index) requested=\(reqDesc) " +
+        Log.info(.config, "setMonitorSource #\(index) requested=\(reqDesc) " +
             "mirrorConfigured=\(mirrorConfigured) compositor=\(compositorDisplay != nil)")
         guard mirrorConfigured, compositorDisplay != nil else {
-            poc4jLog("config", "set source ignored — mirror path not live")
+            Log.info(.config, "set source ignored — mirror path not live")
             return
         }
         guard let m = contentMonitors.first(where: { $0.index == index }) else {
-            poc4jLog("config", "set source ignored — no content monitor #\(index)")
+            Log.info(.config, "set source ignored — no content monitor #\(index)")
             return
         }
 
@@ -2391,14 +2355,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var target = requested
         if case .mirror(let fp) = requested {
             if let id = resolveFingerprint(fp) {
-                poc4jLog("config", "monitor #\(index) mirror source resolved to id=\(id)")
+                Log.info(.config, "monitor #\(index) mirror source resolved to id=\(id)")
             } else {
-                poc4jLog("config", "monitor #\(index) requested mirror source not online — using own")
+                Log.info(.config, "monitor #\(index) requested mirror source not online — using own")
                 target = .own
             }
         }
         guard target != m.source else {
-            poc4jLog("config", "set source #\(index) no-op — already \(reqDesc)")
+            Log.info(.config, "set source #\(index) no-op — already \(reqDesc)")
             return
         }
         let wasOwn = m.isOwn
@@ -2422,7 +2386,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             virtualsParked = false
             parkAttempts = 0
             advanceTopologyGate(by: 0.6)
-            poc4jLog("config", "monitor #\(index) source → own (extended desktop)")
+            Log.info(.config, "monitor #\(index) source → own (extended desktop)")
             activeRenderer?.showToast("Monitor \(index): extended desktop")
         } else {
             // → mirror: no virtual; start the stream on the real display now
@@ -2432,7 +2396,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 if case .mirror(let fp) = target { return fp }
                 return DisplayFingerprint(vendor: 0, model: 0, serial: 0)
             }())
-            poc4jLog("config", "monitor #\(index) source → mirror \(name)")
+            Log.info(.config, "monitor #\(index) source → mirror \(name)")
             activeRenderer?.showToast("Monitor \(index): mirroring \(name)")
         }
         scheduleArrangementSave()
@@ -2443,7 +2407,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// (unplug / lid close) — recreates its virtual through the normal machinery.
     private func revertMonitorToOwn(index: Int, reason: String) {
         guard let m = contentMonitors.first(where: { $0.index == index }), !m.isOwn else { return }
-        poc4jLog("config", "monitor #\(index) mirror→own auto-revert (\(reason))")
+        Log.info(.config, "monitor #\(index) mirror→own auto-revert (\(reason))")
         m.capture?.stop()
         m.capture = nil
         activeRenderer?.detachCapture(fromMonitorIndex: index)
@@ -2469,12 +2433,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // topology churn briefly perturb enumeration. Re-confirm after a settle
             // delay and revert ONLY if the source is still gone (a real unplug).
             let index = m.index
-            poc4jLog("config", "monitor #\(index) mirror source appears offline — confirming in 1.5s")
+            Log.info(.config, "monitor #\(index) mirror source appears offline — confirming in 1.5s")
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let self,
                       let mm = self.contentMonitors.first(where: { $0.index == index }),
                       case .mirror(let fp2) = mm.source, self.resolveFingerprint(fp2) == nil else {
-                    poc4jLog("config", "monitor #\(index) mirror source recovered — no revert")
+                    Log.info(.config, "monitor #\(index) mirror source recovered — no revert")
                     return
                 }
                 self.revertMonitorToOwn(index: index, reason: "mirror source offline (confirmed)")
@@ -2492,25 +2456,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// the macOS desktop). Mirror monitors are rejected — their shape follows the
     /// real display they mirror.
     func setMonitorOrientation(index: Int, portrait: Bool) {
-        poc4jLog("config", "setMonitorOrientation #\(index) portrait=\(portrait) " +
+        Log.info(.config, "setMonitorOrientation #\(index) portrait=\(portrait) " +
             "mirrorConfigured=\(mirrorConfigured)")
         guard mirrorConfigured, compositorDisplay != nil else {
-            poc4jLog("config", "set orientation ignored — mirror path not live")
+            Log.info(.config, "set orientation ignored — mirror path not live")
             return
         }
         guard let m = contentMonitors.first(where: { $0.index == index }) else {
-            poc4jLog("config", "set orientation ignored — no content monitor #\(index)")
+            Log.info(.config, "set orientation ignored — no content monitor #\(index)")
             return
         }
         guard m.isOwn else {
-            poc4jLog("config", "set orientation ignored — monitor #\(index) is a mirror source " +
+            Log.info(.config, "set orientation ignored — monitor #\(index) is a mirror source " +
                 "(shape follows the real display)")
             activeRenderer?.showToast("Monitor \(index): rotate unavailable while mirroring")
             return
         }
         let current = arrangement.monitors.first { $0.index == index }?.portrait ?? false
         guard current != portrait else {
-            poc4jLog("config", "set orientation #\(index) no-op — already \(portrait ? "portrait" : "landscape")")
+            Log.info(.config, "set orientation #\(index) no-op — already \(portrait ? "portrait" : "landscape")")
             return
         }
 
@@ -2537,7 +2501,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         virtualsParked = false
         parkAttempts = 0
         advanceTopologyGate(by: 0.6)
-        poc4jLog("config", "monitor #\(m.index) virtual recreate — \(reason)")
+        Log.info(.config, "monitor #\(m.index) virtual recreate — \(reason)")
         // Diagnostic (4J-3e): dump every renderer quad's aspect/orientation so a
         // "wrong monitor flipped" report can be traced from the file log (the
         // renderer's own print()s don't reach /tmp/XrealPOC2.log).
@@ -2550,7 +2514,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     "cfg=\(cfg?.widthPoints ?? 0)×\(cfg?.heightPoints ?? 0) " +
                     "curv=\(String(format: "%.2f", vm.curvature))"
             }.joined(separator: " | ")
-            poc4jLog("config", "renderer quads after recreate: \(dump)")
+            Log.info(.config, "renderer quads after recreate: \(dump)")
         }
         if let toast { activeRenderer?.showToast(toast) }
         scheduleArrangementSave()
@@ -2578,7 +2542,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let win = self.renderWindow?.frame ?? .zero
             let compCG = comp != 0 ? CGDisplayBounds(comp) : .zero
             let winWanted = comp != 0 ? self.appKitFrame(forCGBounds: compCG) : .zero
-            poc4jLog("config", "POST-RECREATE(+\(Int(after))s) #\(index): " +
+            Log.info(.config, "POST-RECREATE(+\(Int(after))s) #\(index): " +
                 "glassesMirrors=\(mirrors) compositor=\(comp) " +
                 "(\(mirrors == comp && comp != 0 ? "MIRROR-OK" : "MIRROR-WRONG")) " +
                 "vd#\(index)=\(vdDims) quads=[\(quads)] " +
@@ -2622,7 +2586,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let isPortraitNow = CGDisplayPixelsHigh(vd.displayID) > CGDisplayPixelsWide(vd.displayID)
             let wantPortrait = arrangement.monitors.first { $0.index == m.index }?.portrait ?? false
             guard isPortraitNow != wantPortrait else { continue }
-            poc4jLog("config", "layout: monitor #\(m.index) orientation change " +
+            Log.info(.config, "layout: monitor #\(m.index) orientation change " +
                 "(\(isPortraitNow ? "portrait" : "landscape")→\(wantPortrait ? "portrait" : "landscape")) — recreating virtual")
             m.capture?.stop()
             m.capture = nil
@@ -2668,7 +2632,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             acquireDisplaySleepAssertion(reason: "last real display left")
             updateForbiddenRect()   // disable confinement (cursor now lives on main)
             let mainID = CGMainDisplayID()
-            poc4iLog("pace", "*** ZERO REAL DISPLAYS — main is now id=\(mainID) " +
+            Log.debug(.capture, tag: "pace", "*** ZERO REAL DISPLAYS — main is now id=\(mainID) " +
                 "(\(isOwnVirtualDisplay(mainID) ? "our virtual" : "not our virtual")). PROBE: " +
                 "MTKView paces to the MAIN display's refresh; with a virtual main that's the " +
                 "60 Hz virtual. Confirm streams keep delivering + render loop keeps pacing. ***")
@@ -2678,7 +2642,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             zeroRealPromoteSuspended = false
             releaseDisplaySleepAssertion(reason: "real display returned")
             updateForbiddenRect()   // re-enable confinement now that a real main exists
-            poc4iLog("topology", "real display returned — re-parking to restore saved layout")
+            Log.info(.topology, "real display returned — re-parking to restore saved layout")
             virtualsParked = false
             parkAttempts = 0
             advanceTopologyGate(by: 0.6)
@@ -2695,9 +2659,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             IOPMAssertionLevel(kIOPMAssertionLevelOn), name, &pmAssertionID)
         if rc == kIOReturnSuccess {
             pmAssertionHeld = true
-            poc4iLog("pace", "IOPM display-sleep assertion ACQUIRED (\(reason)) id=\(pmAssertionID)")
+            Log.debug(.capture, tag: "pace", "IOPM display-sleep assertion ACQUIRED (\(reason)) id=\(pmAssertionID)")
         } else {
-            poc4iLog("pace", "*** IOPM assertion create FAILED rc=\(rc) ***")
+            Log.debug(.capture, tag: "pace", "*** IOPM assertion create FAILED rc=\(rc) ***")
         }
     }
 
@@ -2706,7 +2670,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let rc = IOPMAssertionRelease(pmAssertionID)
         pmAssertionHeld = false
         pmAssertionID = IOPMAssertionID(0)
-        poc4iLog("pace", "IOPM display-sleep assertion RELEASED (\(reason)) rc=\(rc)")
+        Log.debug(.capture, tag: "pace", "IOPM display-sleep assertion RELEASED (\(reason)) rc=\(rc)")
     }
 
     // MARK: - POC 4J-3a menu-bar state
@@ -2781,9 +2745,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         ("1920 × 1080", 1920, 1080),
     ]
 
-    /// Reveal /tmp/XrealPOC2.log in Finder (About tab).
+    /// Reveal the log file (Log.filePath) in Finder (About tab).
     func revealLogFile() {
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: "/tmp/XrealPOC2.log")])
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Log.filePath)])
     }
 
     /// "Run setup again" (About tab) — clear the flag and reopen onboarding.
@@ -2818,7 +2782,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         firstRunWindow?.close()
         firstRunWindow = nil
         if showTutorial { activeRenderer?.showTutorial() }
-        poc4jLog("config", "first-run complete (tutorial=\(showTutorial))")
+        Log.info(.config, "first-run complete (tutorial=\(showTutorial))")
     }
 
     // MARK: - POC 4J-3b Settings-backed preferences
@@ -2878,7 +2842,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         get { ResolutionApplyMode(rawValue: UserDefaults.standard.string(forKey: resolutionApplyModeKey) ?? "") ?? .fullRebuild }
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: resolutionApplyModeKey)
-            poc4jLog("config", "resolutionApplyMode set → \(newValue.rawValue)")
+            Log.info(.config, "resolutionApplyMode set → \(newValue.rawValue)")
+            refreshMenuState()
+        }
+    }
+
+    /// Beta 5.0a — runtime log verbosity, bridged to the unified logger. The
+    /// setter persists (via Log.minLevel → UserDefaults) and takes effect
+    /// immediately for both sinks; refreshing the menu updates its checkmarks.
+    /// Reachable from the menu-bar "Log Level" submenu and the Settings About
+    /// tab. Default on first run is build-dependent (debug in Debug builds,
+    /// info in Release — Task C).
+    var logLevel: LogLevel {
+        get { Log.minLevel }
+        set {
+            Log.minLevel = newValue
             refreshMenuState()
         }
     }
@@ -2906,9 +2884,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 if newValue { try SMAppService.mainApp.register() }
                 else { try SMAppService.mainApp.unregister() }
-                poc4jLog("config", "launch-at-login -> \(newValue)")
+                Log.info(.config, "launch-at-login -> \(newValue)")
             } catch {
-                poc4jLog("config", "*** launch-at-login toggle failed: \(error) ***")
+                Log.info(.config, "*** launch-at-login toggle failed: \(error) ***")
             }
         }
     }
@@ -2943,7 +2921,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // when it returns to own; not attached → next connect).
         let m = contentMonitors.first { $0.index == index }
         guard mirrorConfigured, compositorDisplay != nil, let m, m.isOwn else {
-            poc4jLog("config", "monitor #\(index) resolution set to \(width)×\(height) — " +
+            Log.info(.config, "monitor #\(index) resolution set to \(width)×\(height) — " +
                 "persisted (mirror path not live / not an own virtual; applies on attach)")
             if mirrorConfigured {
                 activeRenderer?.showToast("\(width)×\(height) saved — reconnect glasses to apply")
@@ -2958,7 +2936,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // way that read as "Monitor 1 went portrait/min-res" even though every
             // layer instrumented as correct. This mode keeps that safe fallback —
             // persist + toast; the next clean cold attach applies it.
-            poc4jLog("config", "monitor #\(index) resolution → \(width)×\(height) (mode=reconnect — applies on replug/relaunch)")
+            Log.info(.config, "monitor #\(index) resolution → \(width)×\(height) (mode=reconnect — applies on replug/relaunch)")
             activeRenderer?.showToast("\(width)×\(height) saved — reconnect glasses to apply")
         case .liveSurgical:
             applyResolutionLiveSurgical(m, index: index, width: width, height: height)
@@ -2978,7 +2956,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// hold if that frame never lands. The 26.5 mirror-hijack flash is corrected on
     /// the next reconfig event by reassertGlassesMirrorIfNeeded.
     private func applyResolutionLiveSurgical(_ m: ContentMonitor, index: Int, width: Int, height: Int) {
-        poc4jLog("config", "monitor #\(index) resolution → \(width)×\(height) LIVE-SURGICAL (B) — " +
+        Log.info(.config, "monitor #\(index) resolution → \(width)×\(height) LIVE-SURGICAL (B) — " +
             "black cover + recreate one virtual")
         activeRenderer?.showAdjustingResolution()
         coverEndMonitorIndex = index
@@ -2997,7 +2975,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// ~12–15 s rebuild the glasses fall back to the native extended desktop
     /// (wallpaper) — the render window is gone, so the cover can't span the gap.
     private func applyResolutionFullRebuild(index: Int, width: Int, height: Int) {
-        poc4jLog("config", "monitor #\(index) resolution → \(width)×\(height) FULL-REBUILD (A) — " +
+        Log.info(.config, "monitor #\(index) resolution → \(width)×\(height) FULL-REBUILD (A) — " +
             "1 s cover then teardown+reattach")
         activeRenderer?.showAdjustingResolution()
         // Let the cover paint on the still-live mirror for ~1 s, then rebuild.
@@ -3018,14 +2996,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// resolutions) into a new named slot.
     func saveCurrentLayout(name: String) {
         guard canSaveLayout else {
-            poc4jLog("config", "save layout ignored — at slot cap (\(LayoutStore.maxSlots))")
+            Log.info(.config, "save layout ignored — at slot cap (\(LayoutStore.maxSlots))")
             return
         }
         let snap = rebuildArrangementFromRenderer() ?? arrangement!
         layouts.append(Layout(id: UUID(), name: name, arrangement: snap))
         layoutStore.save(layouts)
         refreshMenuState()
-        poc4jLog("config", "saved layout '\(name)' (count=\(snap.monitorCount))")
+        Log.info(.config, "saved layout '\(name)' (count=\(snap.monitorCount))")
     }
 
     /// Apply a saved slot: step the monitor count via the tested add/remove
@@ -3066,7 +3044,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         parkAttempts = 0
         advanceTopologyGate(by: 0.6)
         refreshMenuState()
-        poc4jLog("config", "applied layout '\(layout.name)' (count=\(count))")
+        Log.info(.config, "applied layout '\(layout.name)' (count=\(count))")
     }
 
     func renameLayout(id: UUID, to name: String) {
@@ -3132,6 +3110,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var distanceKeepsApparentSize: Bool
         // BETA 5.2y: the gaze-zoom feel (analog / fixed-hold / fixed-toggle).
         var gazeZoomMode: Renderer.GazeZoomMode
+        // Beta 5.0a: runtime log verbosity (About tab picker).
+        var logLevel: LogLevel
     }
 
     /// Everything the Settings window renders, read fresh from live state.
@@ -3173,13 +3153,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             moveSensitivity: moveModeSensitivity,
             statusText: menuState.statusText,
             appVersion: "\(version) (\(build))",
-            logPath: "/tmp/XrealPOC2.log",
+            logPath: Log.filePath,
             renderFPS: r?.measuredFPS ?? 0,
             layouts: layoutList,
             mirrorSources: availableMirrorSources(),
             distanceKeepsApparentSize: r?.distanceKeepsApparentSize
                 ?? arrangement?.distanceKeepsApparentSize ?? false,
-            gazeZoomMode: gazeZoomMode)
+            gazeZoomMode: gazeZoomMode,
+            logLevel: logLevel)
     }
 
     /// Re-assert the render window's frame from the compositor's CURRENT
@@ -3194,7 +3175,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         updateForbiddenRect()
         let frame = appKitFrame(forCGBounds: CGDisplayBounds(comp.displayID))
         if window.frame != frame {
-            poc4iLog("attach", "compositor moved — re-framing window \(window.frame) -> \(frame)")
+            Log.info(.attach, "compositor moved — re-framing window \(window.frame) -> \(frame)")
             window.setFrame(frame, display: true)
         }
     }
@@ -3209,10 +3190,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// subsequent mode-sets return CGError(0) as silent no-ops).
     private func teardownMirrorArchitecture(reason: String) {
         guard compositorDisplay != nil || !contentMonitors.isEmpty || renderWindow != nil else {
-            poc4iLog("teardown", "nothing to tear down reason=\(reason)")
+            Log.info(.attach, tag: "teardown", "nothing to tear down reason=\(reason)")
             return
         }
-        poc4iLog("teardown", "begin reason=\(reason)")
+        Log.info(.attach, tag: "teardown", "begin reason=\(reason)")
 
         // POC 4J-3a: exit Move Mode FIRST — releasing the captured mouse is the
         // one thing that must never be skipped on any teardown path (unplug,
@@ -3258,7 +3239,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             var configRef: CGDisplayConfigRef?
             if CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef {
                 var rc = CGConfigureDisplayMirrorOfDisplay(config, glasses.id, kCGNullDirectDisplay)
-                poc4iLog("teardown", "un-mirror glasses rc=\(rc.rawValue)")
+                Log.info(.attach, tag: "teardown", "un-mirror glasses rc=\(rc.rawValue)")
                 let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue!] as CFDictionary
                 if let modes = CGDisplayCopyAllDisplayModes(glasses.id, opts) as? [CGDisplayMode],
                    let native = modes.filter({ $0.pixelWidth == 3840 && $0.pixelHeight == 1080 })
@@ -3266,7 +3247,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     _ = CGConfigureDisplayWithDisplayMode(config, glasses.id, native, nil)
                 }
                 rc = CGCompleteDisplayConfiguration(config, .forSession)
-                poc4iLog("teardown", "un-mirror complete rc=\(rc.rawValue)")
+                Log.info(.attach, tag: "teardown", "un-mirror complete rc=\(rc.rawValue)")
             }
         }
         mirrorConfigured = false
@@ -3283,7 +3264,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             contentMonitors.removeAll()
             compositorDisplay = nil
         }
-        poc4iLog("teardown", "\(targetMonitorCount) content + compositor virtual displays released")
+        Log.info(.attach, tag: "teardown", "\(targetMonitorCount) content + compositor virtual displays released")
 
         // POC 4J-3a: reflect the detached state in the menu bar.
         refreshMenuState()
@@ -3300,7 +3281,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// gate + recheck from there. (Removed after the 4J-3e session; re-added for
     /// the 4J-3f A/B comparison.)
     private func rebuildMirrorArchitecture(reason: String) {
-        poc4iLog("teardown", "full rebuild begin — \(reason)")
+        Log.info(.attach, tag: "teardown", "full rebuild begin — \(reason)")
         teardownMirrorArchitecture(reason: "rebuild: \(reason)")
         advanceTopologyGate(by: 0.8)
     }
@@ -3318,10 +3299,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard let mode = CGDisplayCopyDisplayMode(main) else { return }
         let rr = mode.refreshRate
         if rr == 0 || abs(rr - 60.0) < 0.5 {
-            poc4iLog("pace", "main display id=\(main) refresh=\(rr) — OK")
+            Log.debug(.capture, tag: "pace", "main display id=\(main) refresh=\(rr) — OK")
             return
         }
-        poc4iLog("pace", "*** MAIN DISPLAY AT \(rr) Hz, NOT 60 — glasses will judder " +
+        Log.debug(.capture, tag: "pace", "*** MAIN DISPLAY AT \(rr) Hz, NOT 60 — glasses will judder " +
                          "(MTKView paces to main). Attempting restore. ***")
         guard let modes = CGDisplayCopyAllDisplayModes(main, nil) as? [CGDisplayMode],
               let target = modes.first(where: {
@@ -3329,14 +3310,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                       && $0.pixelWidth == mode.pixelWidth && $0.pixelHeight == mode.pixelHeight
                       && $0.width == mode.width && $0.height == mode.height
               }) else {
-            poc4iLog("pace", "no matching 60 Hz mode found — fix manually in System Settings")
+            Log.debug(.capture, tag: "pace", "no matching 60 Hz mode found — fix manually in System Settings")
             return
         }
         var configRef: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else { return }
         let rc = CGConfigureDisplayWithDisplayMode(config, main, target, nil)
         let done = CGCompleteDisplayConfiguration(config, .permanently)
-        poc4iLog("pace", "restore 60 Hz: configure rc=\(rc.rawValue) complete(.permanently) rc=\(done.rawValue)")
+        Log.debug(.capture, tag: "pace", "restore 60 Hz: configure rc=\(rc.rawValue) complete(.permanently) rc=\(done.rawValue)")
     }
 
     /// Forwarded from the C-callback trampoline. Re-runs the attach state
@@ -3349,7 +3330,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     ) {
         let glassesPresent = findGlassesCGDisplay() != nil
         let architectureUp = compositorDisplay != nil || !contentMonitors.isEmpty || renderWindow != nil
-        poc4hLog("reconfig",
+        Log.info(.topology, tag: "reconfig",
             "handle display=\(display) flags=[\(describeFlags(flags))] " +
             "glassesPresent=\(glassesPresent) architectureUp=\(architectureUp) " +
             "mirrorConfigured=\(mirrorConfigured) imuInit=\(imu != nil) sbsEngaged=\(sbsEngaged)"
@@ -3361,7 +3342,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // rebuild everything from scratch — and the guardian pass at the
         // top of attach handles the scramble replay our teardown triggers.
         if architectureUp, !glassesPresent {
-            poc4hLog("reconfig", "glasses gone — tearing down mirror architecture")
+            Log.info(.topology, tag: "reconfig", "glasses gone — tearing down mirror architecture")
             teardownMirrorArchitecture(reason: "reconfig:disconnect")
             sbsEngaged = false
             teardownIMU()
@@ -3370,7 +3351,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Try to (re)init the IMU on any display change while it's not yet
         // running. The helper is idempotent and self-serializing.
         if imu == nil {
-            pocLog("handleReconfig: imu==nil, calling tryInit")
+            Log.info(.attach, "handleReconfig: imu==nil, calling tryInit")
             tryInitializeIMU()
         }
 

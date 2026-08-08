@@ -124,7 +124,7 @@ final class ArrangementStore {
         } else {
             fileURL = nil
         }
-        poc4jLog("config", "arrangement store path = \(fileURL?.path ?? "(unavailable)")")
+        Log.info(.config, "arrangement store path = \(fileURL?.path ?? "(unavailable)")")
     }
 
     /// Load the saved arrangement. Returns nil (after logging) on a missing or
@@ -132,7 +132,7 @@ final class ArrangementStore {
     func load() -> Arrangement? {
         guard let fileURL else { return nil }
         guard let data = try? Data(contentsOf: fileURL) else {
-            poc4jLog("config", "no saved arrangement — using defaults")
+            Log.info(.config, "no saved arrangement — using defaults")
             return nil
         }
         do {
@@ -146,11 +146,11 @@ final class ArrangementStore {
             let compDesktop: String
             if let cx = arrangement.compositorOriginX { compDesktop = "(\(cx),\(arrangement.compositorOriginY ?? 0))" }
             else { compDesktop = "unparked" }
-            poc4jLog("config", "loaded arrangement (v\(arrangement.version)): count=\(arrangement.monitorCount) " +
+            Log.info(.config, "loaded arrangement (v\(arrangement.version)): count=\(arrangement.monitorCount) " +
                 "billboardYawOnly=\(arrangement.billboardYawOnly) monitors=\(mons) compositorDesktop=\(compDesktop)")
             return arrangement
         } catch {
-            poc4jLog("config", "*** arrangement file CORRUPT (\(error)) — ignoring, using defaults ***")
+            Log.info(.config, "*** arrangement file CORRUPT (\(error)) — ignoring, using defaults ***")
             return nil
         }
     }
@@ -181,9 +181,9 @@ final class ArrangementStore {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(arrangement)
             try data.write(to: fileURL, options: .atomic)
-            poc4jLog("config", "saved arrangement (count=\(arrangement.monitorCount))")
+            Log.info(.config, "saved arrangement (count=\(arrangement.monitorCount))")
         } catch {
-            poc4jLog("config", "*** arrangement SAVE FAILED: \(error) ***")
+            Log.info(.config, "*** arrangement SAVE FAILED: \(error) ***")
         }
     }
 }

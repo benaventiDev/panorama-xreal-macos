@@ -53,7 +53,7 @@ final class LayoutStore {
         } else {
             fileURL = nil
         }
-        poc4jLog("config", "layout store path = \(fileURL?.path ?? "(unavailable)")")
+        Log.info(.config, "layout store path = \(fileURL?.path ?? "(unavailable)")")
     }
 
     /// Load saved layouts. Missing/corrupt → [] (never a crash).
@@ -61,10 +61,10 @@ final class LayoutStore {
         guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return [] }
         do {
             let file = try JSONDecoder().decode(LayoutsFile.self, from: data)
-            poc4jLog("config", "loaded \(file.layouts.count) layout(s): \(file.layouts.map(\.name))")
+            Log.info(.config, "loaded \(file.layouts.count) layout(s): \(file.layouts.map(\.name))")
             return file.layouts
         } catch {
-            poc4jLog("config", "*** layouts file CORRUPT (\(error)) — ignoring ***")
+            Log.info(.config, "*** layouts file CORRUPT (\(error)) — ignoring ***")
             return []
         }
     }
@@ -77,9 +77,9 @@ final class LayoutStore {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(file).write(to: fileURL, options: .atomic)
-            poc4jLog("config", "saved \(layouts.count) layout(s)")
+            Log.info(.config, "saved \(layouts.count) layout(s)")
         } catch {
-            poc4jLog("config", "*** layouts SAVE FAILED: \(error) ***")
+            Log.info(.config, "*** layouts SAVE FAILED: \(error) ***")
         }
     }
 }
