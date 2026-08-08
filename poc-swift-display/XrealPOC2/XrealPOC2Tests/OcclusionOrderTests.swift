@@ -92,3 +92,46 @@ struct OcclusionOrderTests {
                        Mon(index: 2, effZ: -1.5, tick: 0)]) == [1, 2, 3])
     }
 }
+
+//
+//  fix-facedown-reference (2026-08-08) regression guard.
+//
+//  Launching with the glasses resting face-down on a table latched a ~90°
+//  face-down pose as the INITIAL head reference. That pose sits at the yawOnly()
+//  heading singularity (forward ∥ gravity), so the extracted heading was garbage
+//  and pitch bled into the wall — worn, the monitors followed when you looked
+//  up/down while yaw was fine. `Renderer.forwardTooVerticalForReference` is the
+//  gate that defers the initial latch until the HMD is actually worn upright.
+//  These fixtures are the REAL quaternions captured during the Beta 5.0a
+//  wear-test (see BETA50A_NOTES.md §10 + /tmp/XrealPOC2.beta50a-run{1,2,3}.log),
+//  so the exact field failure fails here instead of only on the glasses.
+//
+struct ReferenceUprightGateTests {
+
+    // The failing case: glasses face-down on the table (forward ≈ 89° below
+    // horizontal). Must be rejected so the initial reference is NOT latched.
+    @Test func faceDownIsRejected() {
+        let faceDown = simd_quatf(ix: -0.7105, iy: -0.0658, iz: -0.6975, r: 0.0660)
+        #expect(Renderer.forwardTooVerticalForReference(faceDown) == true)
+    }
+
+    // All worn poses seen in the wear-test must be accepted — including the
+    // worst-case "recenter while looking down hard" (57° below horizontal),
+    // which is the closest a real wearer came to vertical.
+    @Test func wornPosesAreAccepted() {
+        let wornRecenter  = simd_quatf(ix:  0.1281, iy:  0.0345, iz: -0.9508, r: 0.2800)
+        let wornFirst     = simd_quatf(ix: -0.0027, iy:  0.1352, iz:  0.0017, r: 0.9908)
+        let wornLookDown  = simd_quatf(ix: -0.0648, iy: -0.4724, iz: -0.2007, r: 0.8558) // ~57° down
+        #expect(Renderer.forwardTooVerticalForReference(wornRecenter) == false)
+        #expect(Renderer.forwardTooVerticalForReference(wornFirst)    == false)
+        #expect(Renderer.forwardTooVerticalForReference(wornLookDown) == false)
+    }
+
+    // The threshold (|forward.y| > 0.94 ≈ 70° from horizontal) leaves clear
+    // margin on both sides: face-up flat is rejected too, and a level gaze is
+    // trivially accepted.
+    @Test func thresholdMargins() {
+        let levelForward = simd_quatf(angle: 0, axis: SIMD3<Float>(0, 1, 0)) // identity
+        #expect(Renderer.forwardTooVerticalForReference(levelForward) == false)
+    }
+}

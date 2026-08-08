@@ -1071,6 +1071,26 @@ class Renderer: NSObject, MTKViewDelegate {
         return simd_quatf(simd_float3x3(columns: (right, up, -forward)))
     }
 
+    /// The NED(IMU)→Metal basis change. Single source of truth (was an inline
+    /// literal in the render loop; also used by the reference-uprightness gate).
+    static let nedToMetalQuat = simd_quatf(ix: 0.5, iy: 0.5, iz: -0.5, r: 0.5)
+
+    /// fix-facedown-reference — true when the head's forward axis sits within
+    /// ~asin(maxVerticalSin) of vertical (pointing near-straight up or down),
+    /// i.e. too close to the `yawOnly()` heading singularity to safely latch the
+    /// INITIAL reference. Glasses resting face-down (or face-up) on a table sit
+    /// exactly here (forward ≈ 90° off horizontal, |forward.y| ≈ 1); that latched
+    /// a garbage heading and bled pitch into the wall (monitors followed when you
+    /// looked up/down). Worn use never approaches it — worst measured look-down
+    /// was 57° (|forward.y| = 0.84) vs face-down's 0.9998. INITIAL capture only;
+    /// user recenters are exempt (they happen while worn and must always resolve).
+    static func forwardTooVerticalForReference(_ nedQuat: simd_quatf,
+                                               maxVerticalSin: Float = 0.94) -> Bool {
+        let headMetal = nedToMetalQuat * nedQuat * nedToMetalQuat.inverse
+        let forwardY = headMetal.act(SIMD3<Float>(0, 0, -1)).y
+        return abs(forwardY) > maxVerticalSin
+    }
+
     // Largest pairwise axis-angle distance in the buffer, in radians.
     private func maxPairwiseAxisAngle(_ quats: [simd_quatf]) -> Float {
         var minAbsDot: Float = 1.0
@@ -1154,7 +1174,24 @@ class Renderer: NSObject, MTKViewDelegate {
                     // silently do nothing when the head never fully settles.
                     let recenterTimedOut = pendingRecenter
                         && (CACurrentMediaTime() - recenterRequestedAt) > recenterTimeout
-                    if stillEnough || recenterTimedOut {
+                    // fix-facedown-reference — never latch the INITIAL reference while
+                    // the HMD isn't being worn upright. A device resting face-down/up on
+                    // a table points its forward axis nearly straight along gravity — the
+                    // yawOnly() heading singularity — so it latched a garbage heading and
+                    // pitch bled into the wall (monitors followed on look up/down). When
+                    // that's the case we skip the latch (leaving referenceQuaternion nil,
+                    // so the frame keeps rendering in the normal pre-capture state) and
+                    // retry on a later frame once it's picked up and worn. User recenters
+                    // are exempt: they happen while worn and MUST always resolve (4J-3c).
+                    let deferFacedown = (referenceQuaternion == nil)
+                        && Self.forwardTooVerticalForReference(predicted)
+                    if (stillEnough || recenterTimedOut) && deferFacedown {
+                        if lastSampleFrame % (stabilitySampleStride * 20) < stabilitySampleStride {
+                            Log.info(.tracking, tag: "reference",
+                                "FIRST capture DEFERRED — HMD not upright " +
+                                "(resting face-down/up?); waiting until worn")
+                        }
+                    } else if stillEnough || recenterTimedOut {
                         let isFirstCapture = (referenceQuaternion == nil)
                         referenceQuaternion = predicted
                         pendingRecenter = false
@@ -1201,7 +1238,7 @@ class Renderer: NSObject, MTKViewDelegate {
             }
 
             if let ref = referenceQuaternion {
-                let nedToMetalQuat = simd_quatf(ix: 0.5, iy: 0.5, iz: -0.5, r: 0.5)
+                let nedToMetalQuat = Self.nedToMetalQuat
                 // Absolute head + reference orientations in the Metal frame (Y-up,
                 // gravity-referenced — the IMU's AHRS fuses the accelerometer, so
                 // pitch/roll are absolute and only yaw drifts).
