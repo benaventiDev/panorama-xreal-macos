@@ -121,7 +121,7 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         let inventory = content.displays
             .map { "\($0.displayID)(\($0.width)x\($0.height))" }
             .joined(separator: " ")
-        poc4iLog("capture", "[\(label)] SCK displays: [\(inventory)] — targeting id=\(contentDisplayID)")
+        Log.info(.capture, "[\(label)] SCK displays: [\(inventory)] — targeting id=\(contentDisplayID)")
 
         guard let target = content.displays.first(where: {
             $0.displayID == contentDisplayID
@@ -169,7 +169,7 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         )
         try await stream.startCapture()
         self.stream = stream
-        poc4iLog("capture", "[\(label)] SCStream started — display \(target.displayID) " +
+        Log.info(.capture, "[\(label)] SCStream started — display \(target.displayID) " +
             "(\(target.width)x\(target.height) points) at \(config.width)x\(config.height) px")
     }
 
@@ -181,7 +181,7 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         self.stream = nil
         stream.stopCapture { error in
             if let error {
-                pocPrint("SCStream stop error: \(error.localizedDescription)")
+                Log.warn(.capture, "SCStream stop error: \(error.localizedDescription)")
             }
         }
     }
@@ -236,9 +236,9 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         // display's native size, not another display's.
         if count == 1 {
             if width == expectedWidth && height == expectedHeight {
-                poc4iLog("capture", "[\(label)] routing OK — first frame \(width)x\(height) matches content display")
+                Log.info(.capture, "[\(label)] routing OK — first frame \(width)x\(height) matches content display")
             } else {
-                poc4iLog("capture", "[\(label)] routing MISMATCH (FB17797423?) — first frame " +
+                Log.info(.capture, "[\(label)] routing MISMATCH (FB17797423?) — first frame " +
                     "\(width)x\(height), expected \(expectedWidth)x\(expectedHeight)")
             }
             // POC 4J-3f (B) — signal the first frame once so the wait cover can lift.
@@ -249,7 +249,7 @@ final class ScreenCapture: NSObject, SCStreamDelegate, SCStreamOutput {
         // Heartbeat at roughly 1 Hz so the console shows liveness without
         // spamming. Assumes ~60 fps capture; the print is cheap.
         if count % 60 == 1 {
-            pocPrint("[capture:\(label)] frame=\(count) size=\(width)x\(height)")
+            Log.debug(.capture, tag: "frame", "[\(label)] frame=\(count) size=\(width)x\(height)")
         }
     }
 

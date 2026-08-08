@@ -109,9 +109,9 @@ class GameViewController: NSViewController, MTKViewDelegate {
     private static let nominalFrameSec = 1.0 / 60.0
 
     private func logFrameTimingWindow(callbackIntervals: [Double], durationSec: Double) {
-        av6Log("timing", Self.describePresented(presentationTiming.drainWindow(),
+        Log.debug(.capture, tag: "timing", Self.describePresented(presentationTiming.drainWindow(),
                                                 durationSec: durationSec))
-        av6Log("timing", Self.describeCallbacks(callbackIntervals,
+        Log.debug(.capture, tag: "timing", Self.describeCallbacks(callbackIntervals,
                                                 durationSec: durationSec))
     }
 

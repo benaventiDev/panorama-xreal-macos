@@ -168,7 +168,7 @@ final class EventTapController {
             callback: eventTapTrampoline,
             userInfo: refcon
         ) else {
-            poc4jLog("tap", "*** CGEvent.tapCreate FAILED (Accessibility not granted, trusted=\(trusted)) " +
+            Log.info(.config, tag: "tap", "*** CGEvent.tapCreate FAILED (Accessibility not granted, trusted=\(trusted)) " +
                             "— cursor confinement + global hotkeys DISABLED. Grant in " +
                             "System Settings › Privacy & Security › Accessibility, then relaunch. ***")
             return false
@@ -179,7 +179,7 @@ final class EventTapController {
         CGEvent.tapEnable(tap: newTap, enable: true)
         tap = newTap
         runLoopSource = source
-        poc4jLog("tap", "event tap LIVE (trusted=\(trusted)) — cursor confinement + global hotkeys active")
+        Log.info(.config, tag: "tap", "event tap LIVE (trusted=\(trusted)) — cursor confinement + global hotkeys active")
         return true
     }
 
@@ -195,7 +195,7 @@ final class EventTapController {
         self.tap = nil
         self.runLoopSource = nil
         forbiddenRect = nil
-        poc4jLog("tap", "event tap torn down")
+        Log.info(.config, tag: "tap", "event tap torn down")
     }
 
     // MARK: - Event handling (main thread)
@@ -216,7 +216,7 @@ final class EventTapController {
             // certain user input. Re-enable it so the features survive.
             if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
-                poc4jLog("tap", "tap disabled (\(type == .tapDisabledByTimeout ? "timeout" : "userInput")) — re-enabled")
+                Log.info(.config, tag: "tap", "tap disabled (\(type == .tapDisabledByTimeout ? "timeout" : "userInput")) — re-enabled")
             }
             return Unmanaged.passUnretained(event)
 
@@ -299,7 +299,7 @@ final class EventTapController {
         }
         let handler = moveModeKeyHandler
         DispatchQueue.main.async { handler?(key) }
-        poc4jLog("move", "move-mode key keyCode=\(keyCode) -> \(key) (swallowed)")
+        Log.debug(.tracking, tag: "move", "move-mode key keyCode=\(keyCode) -> \(key) (swallowed)")
         return true
     }
 
@@ -406,7 +406,7 @@ final class EventTapController {
         // the disable-by-timeout threshold.
         let handler = hotkeyHandler
         DispatchQueue.main.async { handler?(action) }
-        poc4jLog("hotkey", "⌘⌥\(shift ? "⇧" : "") keyCode=\(keyCode) -> \(action) (swallowed)")
+        Log.info(.config, tag: "hotkey", "⌘⌥\(shift ? "⇧" : "") keyCode=\(keyCode) -> \(action) (swallowed)")
         return true
     }
 }

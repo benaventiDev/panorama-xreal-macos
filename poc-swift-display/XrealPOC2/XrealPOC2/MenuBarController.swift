@@ -237,6 +237,24 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        // Beta 5.0a — runtime log verbosity (Air feedback #10, the "Spring Boot"
+        // ask). Mirrored in Settings ▸ About; the choice persists across launches.
+        let logItem = NSMenuItem(title: "Log Level", action: nil, keyEquivalent: "")
+        let logSub = NSMenu()
+        let currentLevel = app?.logLevel ?? .info
+        for level in LogLevel.allCases {
+            let it = NSMenuItem(title: level.title,
+                                action: #selector(setLogLevelItem(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = level.rawValue
+            it.state = (level == currentLevel) ? .on : .off
+            logSub.addItem(it)
+        }
+        logItem.submenu = logSub
+        menu.addItem(logItem)
+
+        menu.addItem(.separator())
+
         menu.addItem(action(#selector(openSettings), "Settings…", key: ",",
                             mods: [.command], enabled: true))
         menu.addItem(action(#selector(quit), "Quit", key: "q",
@@ -273,6 +291,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         guard let raw = sender.representedObject as? String,
               let mode = AppDelegate.ResolutionApplyMode(rawValue: raw) else { return }
         app?.resolutionApplyMode = mode
+    }
+
+    @objc private func setLogLevelItem(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? Int,
+              let level = LogLevel(rawValue: raw) else { return }
+        app?.logLevel = level
     }
 
     @objc private func recenter() { commands.recenterWall() }

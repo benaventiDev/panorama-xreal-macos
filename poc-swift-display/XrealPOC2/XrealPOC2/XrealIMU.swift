@@ -44,7 +44,7 @@ class XrealIMU {
         guard rc == 0 else {
             if rc != -4, rc != lastLoggedOrientationRC {
                 lastLoggedOrientationRC = rc
-                pocLog("XrealIMU: xreal_get_orientation rc=\(rc) — returning nil")
+                Log.debug(.tracking, tag: "imu", "XrealIMU: xreal_get_orientation rc=\(rc) — returning nil")
             }
             return nil
         }
@@ -71,7 +71,7 @@ class XrealIMU {
         guard rc == 0 else {
             if rc != -4, rc != lastLoggedAngularVelocityRC {
                 lastLoggedAngularVelocityRC = rc
-                pocLog("XrealIMU: xreal_get_angular_velocity rc=\(rc) — returning nil")
+                Log.debug(.tracking, tag: "imu", "XrealIMU: xreal_get_angular_velocity rc=\(rc) — returning nil")
             }
             return nil
         }

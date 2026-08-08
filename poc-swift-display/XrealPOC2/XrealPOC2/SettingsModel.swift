@@ -33,6 +33,8 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var statusText = ""
     @Published private(set) var appVersion = ""
     @Published private(set) var logPath = ""
+    // Beta 5.0a — runtime log verbosity (About tab picker).
+    @Published private(set) var logLevel: LogLevel = .info
     @Published private(set) var renderFPS: Double = 0
     @Published private(set) var layouts: [LayoutRow] = []
     // POC 4J-3c — the REAL displays a monitor may mirror (own is offered by the UI).
@@ -69,6 +71,7 @@ final class SettingsModel: ObservableObject {
         statusText = s.statusText
         appVersion = s.appVersion
         logPath = s.logPath
+        logLevel = s.logLevel
         renderFPS = s.renderFPS
         layouts = s.layouts.map { LayoutRow(id: $0.id, name: $0.name) }
         mirrorSources = s.mirrorSources
@@ -201,4 +204,9 @@ final class SettingsModel: ObservableObject {
 
     func revealLog() { app?.revealLogFile() }
     func runSetupAgain() { app?.runSetupAgain() }
+    /// Beta 5.0a — change runtime log verbosity; persists + applies immediately.
+    func setLogLevel(_ level: LogLevel) {
+        app?.logLevel = level
+        logLevel = level
+    }
 }
