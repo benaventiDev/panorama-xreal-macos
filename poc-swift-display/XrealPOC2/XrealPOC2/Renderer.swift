@@ -289,6 +289,13 @@ class Renderer: NSObject, MTKViewDelegate {
     private var lastSampleFrame: Int = -1_000_000
     private let stabilityAngleThreshold: Float = 2.0 * (.pi / 180.0)
     private var calibrationStartTime: CFAbsoluteTime?
+    // fix-facedown-reference DIAGNOSTIC — IMU-based wear (take-off) heuristic.
+    // The driver exposes no proximity sensor, so we infer "taken off / set down"
+    // from the AHRS: sustained stillness (gyro≈0) while non-upright = likely off;
+    // return to upright or motion = likely back on. Heuristic only — pair it with
+    // the display connect/disconnect lines (topology/reconfig) for ground truth.
+    private var wearLikelyOff = false
+    private var wearStillSince: CFTimeInterval?
     private var pendingRecenter: Bool = false
     // POC 4J-3g — on a recenter press, snap the wall to the new point of view on the
     // NEXT frame (instant feedback / a virtual reference), then let `pendingRecenter`
@@ -1134,6 +1141,59 @@ class Renderer: NSObject, MTKViewDelegate {
                 predicted = raw
             }
 
+            // fix-facedown-reference DIAGNOSTIC (temporary, no behaviour change) —
+            // throttled ~2 Hz window on the AHRS output so we can watch gravity/
+            // pitch converge across face-down launches. The pitch-follow bug is
+            // pseudo-random and independent of the captured reference quaternion,
+            // so the suspect is the IMU AHRS gravity estimate being mis-seeded when
+            // the glasses init while still & non-upright, then re-converging over
+            // seconds once worn. Smoking gun to look for: while the head is HELD
+            // STILL (gyro≈0), pitch / upTilt should NOT drift — if they do, gravity
+            // is re-converging. Also: when worn, physical head pitch must move
+            // `pitch` 1:1; if `pitch` barely changes as you look up/down, the AHRS
+            // pitch axis is dead/mis-calibrated this session (= the bug).
+            if frameCount % 30 == 0 {
+                let nedToMetal = simd_quatf(ix: 0.5, iy: 0.5, iz: -0.5, r: 0.5)
+                let hm = nedToMetal * predicted * nedToMetal.inverse
+                let fwd = hm.act(SIMD3<Float>(0, 0, -1))
+                let up  = hm.act(SIMD3<Float>(0, 1, 0))
+                let pitch = asin(max(-1, min(1, fwd.y))) * 180 / .pi   // + up / − down
+                let yaw   = atan2(fwd.x, -fwd.z) * 180 / .pi           // heading
+                let upTilt = acos(max(-1, min(1, up.y))) * 180 / .pi   // device-up vs world-up
+                let gyro = simd_length(imu?.latestAngularVelocity() ?? .zero) * 180 / .pi
+                let elapsed = CFAbsoluteTimeGetCurrent()
+                    - (calibrationStartTime ?? CFAbsoluteTimeGetCurrent())
+                Log.info(.tracking, tag: "ahrs", String(format:
+                    "t=%.1fs pitch=%+.1f° yaw=%+.1f° upTilt=%.1f° gyro=%.1f°/s ref=%@",
+                    elapsed, pitch, yaw, upTilt, gyro,
+                    referenceQuaternion == nil ? "none" : "set"))
+
+                // Wear (take-off) heuristic — see wearLikelyOff declaration. Taken
+                // off/set down: non-upright AND still for ≥3 s. Back on: upright
+                // again, or clear motion. Logged only on a state CHANGE so the file
+                // stays greppable (`grep wear`). The user asked for this so a "it
+                // broke right after I took them off" report has a timestamp to anchor to.
+                let now = CACurrentMediaTime()
+                let settledOff = (upTilt > 50.0) && (gyro < 2.0)
+                if settledOff {
+                    if wearStillSince == nil { wearStillSince = now }
+                    if !wearLikelyOff, let since = wearStillSince, now - since > 3.0 {
+                        wearLikelyOff = true
+                        Log.info(.tracking, tag: "wear", String(format:
+                            "likely TAKEN OFF / set down — upTilt=%.1f° gyro=%.1f°/s pitch=%+.1f° (heuristic)",
+                            upTilt, gyro, pitch))
+                    }
+                } else {
+                    wearStillSince = nil
+                    if wearLikelyOff && (upTilt < 30.0 || gyro > 15.0) {
+                        wearLikelyOff = false
+                        Log.info(.tracking, tag: "wear", String(format:
+                            "likely PUT ON / worn again — upTilt=%.1f° gyro=%.1f°/s pitch=%+.1f° (heuristic)",
+                            upTilt, gyro, pitch))
+                    }
+                }
+            }
+
             if frameCount - lastSampleFrame >= stabilitySampleStride {
                 lastSampleFrame = frameCount
 
@@ -1238,7 +1298,7 @@ class Renderer: NSObject, MTKViewDelegate {
             }
 
             if let ref = referenceQuaternion {
-                let nedToMetalQuat = Self.nedToMetalQuat
+                let nedToMetalQuat = simd_quatf(ix: 0.5, iy: 0.5, iz: -0.5, r: 0.5)
                 // Absolute head + reference orientations in the Metal frame (Y-up,
                 // gravity-referenced — the IMU's AHRS fuses the accelerometer, so
                 // pitch/roll are absolute and only yaw drifts).

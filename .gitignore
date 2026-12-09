@@ -1,0 +1,60 @@
+# --- macOS ---
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# --- Rust ---
+target/
+**/*.rs.bk
+
+# --- Swift / Xcode ---
+.build/
+DerivedData/
+build/
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.profraw
+*.profdata
+.swiftpm/
+Packages/
+
+# --- Build products / packages ---
+dist/
+*.app/
+*.app
+*.dmg
+*.pkg
+*.zip
+*.dylib
+*.a
+*.o
+*.ipa
+*.xcarchive/
+
+# --- Logs, captures, local repro data ---
+*.log
+logs/
+*.trace
+*.pcap
+*.pcapng
+*.mov
+*.mp4
+repro-*/
+
+# --- Secrets / signing (never commit) ---
+.env
+.env.*
+*.p12
+*.pem
+*.key
+*.cer
+*.mobileprovision
+*.provisionprofile
+
+# --- Vendor reverse-engineering material (proprietary, not redistributable) ---
+nebula-re/
+
+# --- Old per-subproject git histories kept locally ---
+.git-local-history/

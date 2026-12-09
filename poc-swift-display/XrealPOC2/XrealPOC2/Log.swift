@@ -89,11 +89,26 @@ enum LogCategory: String, CaseIterable, Sendable {
 
 enum Log {
 
-    /// THE single log-file path constant. Beta 5.0 (deferred) renames this to
-    /// `/tmp/Panorama.log`; that rename is now a one-line change here. Every
-    /// other reference (file sink, About-tab "Reveal in Finder", settings
-    /// snapshot) reads this constant — grep for `Log.filePath`.
-    static let filePath = "/tmp/XrealPOC2.log"
+    /// Persistent log directory — survives reboots (unlike the old `/tmp` path,
+    /// which macOS clears). One timestamped file PER LAUNCH is written here so a
+    /// "I saw the bug at HH:MM on day X" report maps to exactly one file.
+    /// `~/Documents/Panorama/Logs/` was chosen (over `~/Library/Logs`) so it's
+    /// trivial to find in Finder and zip up to send back after the trip.
+    static let logDirectory: String = {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Documents/Panorama/Logs", isDirectory: true).path
+    }()
+
+    /// THE current log-file path. Set to the per-launch file by `bootstrap()`;
+    /// every other reference (file sink, About-tab "Reveal in Finder", settings
+    /// snapshot) reads this — grep for `Log.filePath`. Holds a sane default until
+    /// bootstrap runs (first thing at launch, long before any UI reads it).
+    static private(set) var filePath: String = logDirectory + "/Panorama.log"
+
+    /// This launch's `YYYYMMDD-HHMMSS` stamp. Diagnostics names its companion
+    /// files (`-system.log`, `-snapshots.log`) with it so all three files from
+    /// one launch sort together.
+    static private(set) var launchID: String = ""
 
     /// UserDefaults key for the persisted runtime verbosity (survives launches).
     static let levelDefaultsKey = "panorama.logVerbosityLevel"
@@ -131,19 +146,43 @@ enum Log {
     private static var fileHandle: FileHandle?   // touched only on fileQueue
 
     /// Call ONCE at launch, before other subsystems log. Restores the persisted
-    /// level (or the build default on first run) and (re)opens the file with a
-    /// dated header. Truncates the file per launch, as the old logger did.
+    /// level (or the build default on first run), picks a fresh per-launch file
+    /// in `logDirectory`, and opens it with a dated+timestamped banner.
+    ///
+    /// fix-facedown-reference DIAGNOSTIC: one file PER LAUNCH, named
+    /// `Panorama-YYYYMMDD-HHMMSS.log`, in a persistent folder (survives reboots,
+    /// unlike the old `/tmp`). A repro hunt across a multi-day trip leaves one
+    /// file per app launch; the user's "I saw it at HH:MM on <date>" maps to the
+    /// file whose name is the launch just before that time.
     static func bootstrap() {
         let stored = UserDefaults.standard.object(forKey: levelDefaultsKey) as? Int
         let level = stored.flatMap(LogLevel.init(rawValue:)) ?? .buildDefault
         levelLock.withLock { $0 = level }
+
+        // Compute the per-launch filename synchronously so Log.filePath is valid
+        // immediately (the About-tab reveal / settings snapshot may read it); the
+        // directory create + file open happen off-thread on the file queue.
+        launchID = launchStamp()
+        filePath = logDirectory + "/Panorama-\(launchID).log"
         fileQueue.async {
+            try? FileManager.default.createDirectory(
+                atPath: logDirectory, withIntermediateDirectories: true)
             FileManager.default.createFile(atPath: filePath, contents: nil)
             fileHandle = FileHandle(forWritingAtPath: filePath)
-            if let d = (dateHeader(level) + "\n").data(using: .utf8) {
+            if let d = (launchHeader(level) + "\n").data(using: .utf8) {
                 fileHandle?.write(d)
             }
         }
+    }
+
+    /// `YYYYMMDD-HHMMSS` in LOCAL time for the per-launch filename.
+    private static func launchStamp() -> String {
+        var t = time_t(Int(Date().timeIntervalSince1970))
+        var parts = tm()
+        localtime_r(&t, &parts)
+        return String(format: "%04d%02d%02d-%02d%02d%02d",
+                      parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday,
+                      parts.tm_hour, parts.tm_min, parts.tm_sec)
     }
 
     // MARK: Public API
@@ -203,13 +242,17 @@ enum Log {
                       parts.tm_hour, parts.tm_min, parts.tm_sec, ms)
     }
 
-    private static func dateHeader(_ level: LogLevel) -> String {
+    /// fix-facedown-reference DIAGNOSTIC — full date + wall-clock TIME banner at
+    /// the top of each per-launch file so a user's "reproduced it at HH:MM" maps
+    /// to the right file even if the clock crossed midnight mid-session.
+    private static func launchHeader(_ level: LogLevel) -> String {
         let now = Date().timeIntervalSince1970
         var t = time_t(Int(now))
         var parts = tm()
         localtime_r(&t, &parts)
         return String(format:
-            "===== Panorama log — %04d-%02d-%02d  (initial level: %@) =====",
-            parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday, level.title)
+            "===== Panorama LAUNCH — %04d-%02d-%02d %02d:%02d:%02d  (level: %@) =====",
+            parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday,
+            parts.tm_hour, parts.tm_min, parts.tm_sec, level.title)
     }
 }

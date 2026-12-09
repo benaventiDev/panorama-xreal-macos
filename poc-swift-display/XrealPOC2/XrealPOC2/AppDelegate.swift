@@ -303,6 +303,41 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var virtualsParked = false
     private var mirrorConfigured = false
 
+    // 2026-11-02 Air incident — a saved WindowServer display config replayed
+    // on a topology change can drop the glasses from the online list for a
+    // moment (glasses `[remove|disabled]`, then re-added ~1–2 s later) while
+    // their USB side never left. Tearing everything down on that blip is what
+    // escalated into the connect/drop loop. While the glasses' USB device is
+    // still present we hold the architecture for `displayDropGrace` seconds and
+    // only tear down if the display hasn't come back. `displayDropGeneration`
+    // invalidates a pending grace check when a newer drop or teardown supersedes it.
+    private let displayDropGrace: TimeInterval = 2.5
+    private var displayDropPending = false
+    private var displayDropGeneration = 0
+
+    // Set at the top of applicationWillTerminate. The quit path pumps the run
+    // loop, and a reconfig event landing there re-entered attach and created a
+    // fresh compositor mid-exit (Air, 2026-11-02 23:07) — handing WindowServer
+    // one more un-mirrored display set to save. Attach is a no-op once set.
+    private var terminating = false
+
+    // Stereo "keep your head still" cover held over the glasses for the whole
+    // gap of a full resolution rebuild (see RebuildCoverWindow). Closed shortly
+    // after the new render window is up, or by the safety timeout.
+    private var rebuildCover: RebuildCoverWindow?
+    private var rebuildCoverGeneration = 0
+    private let rebuildCoverTimeout: TimeInterval = 20
+
+    // Mirror tug-of-war breaker (same incident): WindowServer kept re-applying a
+    // saved "glasses NOT mirrored" config for the current display set ~1×/s and
+    // the guard kept re-pointing. Our `.forSession` mirror never reaches the
+    // persistent store, so the stale entry wins every replay. After
+    // `mirrorFightThreshold` re-points inside `mirrorFightWindow` seconds, the
+    // next re-point is committed `.permanently` so the store learns the mirror.
+    private var mirrorRepointTimes: [CFAbsoluteTime] = []
+    private let mirrorFightThreshold = 3
+    private let mirrorFightWindow: TimeInterval = 10
+
     // POC 4J-3c (Feature A) — zero-real-display / clamshell handling. When the
     // last real display leaves the topology (lid closes, monitors unplugged) the
     // guardian promotes Xreal Monitor 1 to main so the desktop lands in the
@@ -482,6 +517,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Beta 5.0a Task W — instrument the wake path (info level, timestamped).
         registerPowerNotifications()
 
+        // 2026-11-02 Air SBS-drop hunt — environment, macOS system-log stream,
+        // memory/thermal/power watch, and hardware snapshots (Diagnostics.swift).
+        Diagnostics.start()
+
         // POC 4J-2: load the saved arrangement (or fall back to a default
         // side-by-side layout) BEFORE attach so the virtual-display count and
         // per-monitor resolutions are known when creation begins. The count is
@@ -562,9 +601,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        terminating = true
+        closeRebuildCover()
         if let m = pinchGlobalMonitor { NSEvent.removeMonitor(m); pinchGlobalMonitor = nil }
         if let m = pinchLocalMonitor { NSEvent.removeMonitor(m); pinchLocalMonitor = nil }
         teardownMirrorArchitecture(reason: "applicationWillTerminate")
+        // Hand the glasses back in plain 2D — left in SBS they show a squashed
+        // double-wide desktop until replugged. Blocks ~250 ms; fine at quit,
+        // and the run-loop pump below absorbs the resulting reconfig.
+        if let imu, sbsEngaged {
+            do {
+                try imu.setDisplayMode(.mode2D)
+                Log.info(.attach, tag: "teardown", "glasses restored to 2D")
+            } catch {
+                Log.info(.attach, tag: "teardown", "restore 2D FAILED — error=\(error)")
+            }
+        }
         // The 26.5 scramble replay fires on our OWN teardown too (probe
         // extra finding 1 — the glasses re-mirrored the LG right after the
         // probe-7 app quit). Pump the run loop briefly so WindowServer's
@@ -921,6 +973,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 try imu.setDisplayMode(.modeSBS3D)
                 let dt = CFAbsoluteTimeGetCurrent() - start
                 Log.info(.attach, String(format: "engageSBS: returned OK in %.3fs (OLED will switch in ~500-1500ms)", dt))
+                Diagnostics.snapshot(reason: "4s after SBS engage", after: 4)
             } catch {
                 let dt = CFAbsoluteTimeGetCurrent() - start
                 Log.info(.attach, String(format: "engageSBS: FAILED after %.3fs — error=\(error)", dt))
@@ -1119,12 +1172,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 uuid = "(nil)"
             }
+            // 2026-11-02: + current mode (refresh, backing pixels, IO flags),
+            // builtin/asleep/mirror-set and desktop origin, to compare the
+            // Air's glasses link against the Studio's.
+            let b = CGDisplayBounds(id)
+            let mode = CGDisplayCopyDisplayMode(id).map {
+                String(format: "mode=%ldx%ld@%.2fHz px=%ldx%ld io=0x%x",
+                       $0.width, $0.height, $0.refreshRate, $0.pixelWidth, $0.pixelHeight, $0.ioFlags)
+            } ?? "mode=nil"
             Log.info(.topology, tag: "guardian", "[inventory:\(context)] id=\(id) uuid=\(uuid) " +
                 "vendor=\(CGDisplayVendorNumber(id)) model=\(CGDisplayModelNumber(id)) " +
                 "serial=\(CGDisplaySerialNumber(id)) " +
                 "\(CGDisplayPixelsWide(id))x\(CGDisplayPixelsHigh(id)) " +
                 "main=\(CGDisplayIsMain(id)) mirrors=\(CGDisplayMirrorsDisplay(id)) " +
-                "active=\(CGDisplayIsActive(id))")
+                "active=\(CGDisplayIsActive(id)) builtin=\(CGDisplayIsBuiltin(id)) " +
+                "asleep=\(CGDisplayIsAsleep(id)) inMirrorSet=\(CGDisplayIsInMirrorSet(id)) " +
+                "origin=(\(Int(b.origin.x)),\(Int(b.origin.y))) \(mode)")
         }
     }
 
@@ -1358,6 +1421,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     ///   7. stereo render window on the compositor virtual
     ///   8. SCK capture of the content virtual at native pixels
     fileprivate func attachToGlasses() {
+        if terminating { return }
         // Step 0 (FIX-1 guardian): undo macOS's scrambled per-topology
         // restore before anything else touches the displays. If a change
         // was submitted — or one is still settling — bail; the settle
@@ -1379,6 +1443,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // wedge attach here forever (POC 4J-2). By that point SBS is already
         // engaged, so the gate is no longer needed.
         if compositorDisplay == nil && CGDisplayPixelsWide(glasses.id) != 3840 {
+            // Already SBS, just in the HiDPI duplicate mode → fix the mode
+            // instead of re-requesting an engage that's latched as done.
+            if repairScaledSBSModeIfNeeded(glasses.id) {
+                advanceTopologyGate(by: 1.0)
+                return
+            }
             Log.info(.attach, "attach: glasses at \(CGDisplayPixelsWide(glasses.id))px — requesting SBS engage")
             engageSBSIfReady()
             return
@@ -1408,6 +1478,35 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             compositorDisplay = vd
             Log.info(.topology, "compositor virtual created id=\(vd.displayID) (3840x1080@60 LoDPI)")
             advanceTopologyGate(by: 0.6)
+            return
+        }
+
+        // Self-heal: an external actor can dissolve our mirror without any
+        // display disappearing — a second app instance's guardian did
+        // exactly that (2026-07-07), and a scramble replay could too. The
+        // gate above keeps this from misfiring on stale reads during our
+        // own mirror transaction's settle window.
+        if mirrorConfigured, let comp = compositorDisplay,
+           CGDisplayMirrorsDisplay(glasses.id) != comp.displayID {
+            Log.info(.mirror, "mirror dissolved externally (glasses mirrors=" +
+                "\(CGDisplayMirrorsDisplay(glasses.id)), expected \(comp.displayID)) — re-arming")
+            mirrorConfigured = false
+        }
+
+        // Step 6 (moved ahead of content creation, 2026-11-02 Air incident):
+        // glasses hardware-mirror the compositor AS SOON AS it exists.
+        // WindowServer saves every intermediate display set to its persistent
+        // store; mirroring only at the end left one "glasses NOT mirrored"
+        // entry per creation step, and a later runtime remove / relaunch that
+        // landed on one replayed it against us. Mirrored first, every set we
+        // pass through is saved mirrored — the same order the runtime
+        // add-monitor path already uses. A 26.5 hijack of the mirror onto a new
+        // content virtual is cured by the self-heal above + the reconfig guard.
+        if !mirrorConfigured {
+            if configureGlassesMirror(glassesID: glasses.id) {
+                mirrorConfigured = true
+                advanceTopologyGate(by: 1.0)
+            }
             return
         }
         // Ensure a model exists for every monitor 1…targetMonitorCount. Models
@@ -1469,27 +1568,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 // Retry after the gate reopens (rc=1001 is transient —
                 // the display finishes registering within ~1 s).
-                advanceTopologyGate(by: 1.0)
-            }
-            return
-        }
-
-        // Self-heal: an external actor can dissolve our mirror without any
-        // display disappearing — a second app instance's guardian did
-        // exactly that (2026-07-07), and a scramble replay could too. The
-        // gate above keeps this from misfiring on stale reads during our
-        // own mirror transaction's settle window.
-        if mirrorConfigured, let comp = compositorDisplay,
-           CGDisplayMirrorsDisplay(glasses.id) != comp.displayID {
-            Log.info(.mirror, "mirror dissolved externally (glasses mirrors=" +
-                "\(CGDisplayMirrorsDisplay(glasses.id)), expected \(comp.displayID)) — re-arming")
-            mirrorConfigured = false
-        }
-
-        // Step 6: glasses hardware-mirror the compositor.
-        if !mirrorConfigured {
-            if configureGlassesMirror(glassesID: glasses.id) {
-                mirrorConfigured = true
                 advanceTopologyGate(by: 1.0)
             }
             return
@@ -1819,7 +1897,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// deliberately: persisting a mirror onto a display that won't exist at
     /// next login would hand the 26.5 scramble replay a new broken
     /// preference to restore.
-    private func configureGlassesMirror(glassesID: CGDirectDisplayID) -> Bool {
+    ///
+    /// `permanent` is only set by the tug-of-war breaker (see
+    /// `mirrorRepointTimes`): the stored entry it overwrites is for a display
+    /// set that contains our compositor, so it can only ever replay while
+    /// Panorama is running — where the mirror is exactly what we want.
+    private func configureGlassesMirror(glassesID: CGDirectDisplayID, permanent: Bool = false) -> Bool {
         guard let comp = compositorDisplay else { return false }
         var configRef: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
@@ -1828,8 +1911,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let rc = CGConfigureDisplayMirrorOfDisplay(config, glassesID, comp.displayID)
         Log.info(.mirror, "glasses(\(glassesID)) <- compositor(\(comp.displayID)) rc=\(rc.rawValue)")
-        let done = CGCompleteDisplayConfiguration(config, .forSession)
-        Log.info(.mirror, "complete(.forSession) rc=\(done.rawValue)")
+        let option: CGConfigureOption = permanent ? .permanently : .forSession
+        let done = CGCompleteDisplayConfiguration(config, option)
+        Log.info(.mirror, "complete(\(permanent ? ".permanently" : ".forSession")) rc=\(done.rawValue)")
         return done == .success
     }
 
@@ -1912,6 +1996,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // POC 4J-3c: start the guard that keeps this window front on the compositor
         // (see reassertRenderWindow) so a window-management gesture can't strand it.
         startRenderWindowGuard()
+
+        // A resolution rebuild's wait cover can come down once the new window
+        // has had a moment to draw its first frames.
+        if rebuildCover != nil {
+            let generation = rebuildCoverGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self, self.rebuildCoverGeneration == generation else { return }
+                self.closeRebuildCover()
+            }
+        }
     }
 
     /// POC 4J-3c — keep the stereo render window front on the compositor. A light
@@ -2011,7 +2105,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard current != comp.displayID else { return }
         Log.info(.mirror, "guard: glasses mirror WRONG target (mirrors=\(current), " +
             "expected compositor \(comp.displayID)) — re-pointing")
-        _ = configureGlassesMirror(glassesID: glasses.id)
+        // Tug-of-war breaker: repeated re-points mean WindowServer keeps
+        // replaying a stored un-mirrored config for this display set. Commit
+        // the mirror permanently so the store stops fighting us.
+        let now = CFAbsoluteTimeGetCurrent()
+        mirrorRepointTimes = mirrorRepointTimes.filter { now - $0 < mirrorFightWindow } + [now]
+        let fighting = mirrorRepointTimes.count >= mirrorFightThreshold
+        if fighting {
+            Log.info(.mirror, "guard: \(mirrorRepointTimes.count) re-points in " +
+                "\(Int(mirrorFightWindow))s — macOS is replaying a stale saved config; " +
+                "committing the mirror .permanently")
+            mirrorRepointTimes.removeAll()
+        }
+        _ = configureGlassesMirror(glassesID: glasses.id, permanent: fighting)
     }
 
     /// POC 4J-1 — refresh the cursor-confinement rect from the compositor's
@@ -2980,9 +3086,47 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         activeRenderer?.showAdjustingResolution()
         // Let the cover paint on the still-live mirror for ~1 s, then rebuild.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.rebuildMirrorArchitecture(reason: "resolution #\(index) → \(width)×\(height)")
+            guard let self else { return }
+            self.showRebuildCover()
+            self.rebuildMirrorArchitecture(reason: "resolution #\(index) → \(width)×\(height)")
+            self.positionRebuildCover()
         }
         logPostRecreateState(index: index, after: 15)
+    }
+
+    /// Raise the stereo wait cover for the teardown→reattach gap. Self-closes
+    /// after `rebuildCoverTimeout` if the rebuild never brings a window up.
+    private func showRebuildCover() {
+        rebuildCover?.close()
+        rebuildCover = RebuildCoverWindow(message: "Adjusting resolution…\nKeep your head still")
+        rebuildCoverGeneration += 1
+        let generation = rebuildCoverGeneration
+        positionRebuildCover()
+        Log.info(.config, "rebuild cover shown")
+        DispatchQueue.main.asyncAfter(deadline: .now() + rebuildCoverTimeout) { [weak self] in
+            guard let self, self.rebuildCoverGeneration == generation, self.rebuildCover != nil else { return }
+            Log.info(.config, "rebuild cover timed out after \(Int(self.rebuildCoverTimeout))s — closing")
+            self.closeRebuildCover()
+        }
+    }
+
+    /// Keep the cover over whatever the glasses show right now: their own
+    /// extended desktop once un-mirrored, or the display they mirror (the new
+    /// compositor, or a virtual 26.5 briefly hijacked them onto). Called on every
+    /// settled reconfig.
+    private func positionRebuildCover() {
+        guard let cover = rebuildCover, let glasses = findGlassesCGDisplay() else { return }
+        let master = CGDisplayMirrorsDisplay(glasses.id)
+        let shown = master != kCGNullDirectDisplay ? master : glasses.id
+        cover.show(frame: appKitFrame(forCGBounds: CGDisplayBounds(shown)))
+    }
+
+    private func closeRebuildCover() {
+        guard let cover = rebuildCover else { return }
+        cover.close()
+        rebuildCover = nil
+        rebuildCoverGeneration += 1
+        Log.info(.config, "rebuild cover closed")
     }
 
     // MARK: - POC 4J-3b layout slots (Task 2)
@@ -3240,10 +3384,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef {
                 var rc = CGConfigureDisplayMirrorOfDisplay(config, glasses.id, kCGNullDirectDisplay)
                 Log.info(.attach, tag: "teardown", "un-mirror glasses rc=\(rc.rawValue)")
-                let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue!] as CFDictionary
-                if let modes = CGDisplayCopyAllDisplayModes(glasses.id, opts) as? [CGDisplayMode],
-                   let native = modes.filter({ $0.pixelWidth == 3840 && $0.pixelHeight == 1080 })
-                                     .max(by: { $0.refreshRate < $1.refreshRate }) {
+                if let native = glassesNativeSBSMode(glasses.id) {
                     _ = CGConfigureDisplayWithDisplayMode(config, glasses.id, native, nil)
                 }
                 rc = CGCompleteDisplayConfiguration(config, .forSession)
@@ -3320,6 +3461,98 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Log.debug(.capture, tag: "pace", "restore 60 Hz: configure rc=\(rc.rawValue) complete(.permanently) rc=\(done.rawValue)")
     }
 
+    /// The glasses' native SBS mode: 3840×1080 pixels at 1× (3840 POINTS wide).
+    /// Matching on pixels alone also matches the HiDPI duplicate (1920×540
+    /// points, same 3840×1080 backing) — picking that one on a rebuild left the
+    /// glasses reading 1920 wide, so attach kept asking for an SBS engage that
+    /// was already latched and waited forever (Air, 2026-11-02 22:56).
+    private func glassesNativeSBSMode(_ id: CGDirectDisplayID) -> CGDisplayMode? {
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue!] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode] else { return nil }
+        return modes
+            .filter { $0.pixelWidth == 3840 && $0.pixelHeight == 1080 && $0.width == 3840 }
+            .max(by: { $0.refreshRate < $1.refreshRate })
+    }
+
+    /// Glasses physically in SBS (3840 px backing) but in the HiDPI 1920×540
+    /// mode → switch them back to the 1× native mode. Returns true if a fix
+    /// was submitted (the setMode reconfig re-enters attach).
+    private func repairScaledSBSModeIfNeeded(_ id: CGDirectDisplayID) -> Bool {
+        guard let current = CGDisplayCopyDisplayMode(id),
+              current.pixelWidth == 3840, current.width != 3840,
+              let native = glassesNativeSBSMode(id) else { return false }
+        var configRef: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else { return false }
+        let rc = CGConfigureDisplayWithDisplayMode(config, id, native, nil)
+        let done = CGCompleteDisplayConfiguration(config, .forSession)
+        Log.info(.attach, "attach: glasses in SBS but scaled mode \(current.width)x\(current.height) — " +
+            "restoring native 3840x1080 rc=\(rc.rawValue) complete rc=\(done.rawValue)")
+        return done == .success
+    }
+
+    /// The glasses left the online display list while the architecture is up.
+    /// A real unplug (USB gone too) tears down at once, as before. If the
+    /// glasses' USB device is still attached it's a WindowServer replay blip,
+    /// not an unplug: hold everything for `displayDropGrace` and only tear down
+    /// if the display is still missing then.
+    private func handleGlassesDisplayGone() {
+        if displayDropPending { return }   // a grace check is already scheduled
+        guard isGlassesUSBAttached() else {
+            Log.info(.topology, tag: "reconfig", "glasses gone (USB gone too) — tearing down mirror architecture")
+            tearDownForDisconnect()
+            return
+        }
+        displayDropPending = true
+        displayDropGeneration += 1
+        let generation = displayDropGeneration
+        Log.info(.topology, tag: "reconfig", "glasses display dropped but USB still attached — " +
+            "holding architecture \(displayDropGrace)s before deciding")
+        Log.info(.system, tag: "env", "at display drop: \(Diagnostics.stateLine())")
+        DispatchQueue.main.asyncAfter(deadline: .now() + displayDropGrace) { [weak self] in
+            guard let self, self.displayDropPending, self.displayDropGeneration == generation else { return }
+            self.displayDropPending = false
+            if self.findGlassesCGDisplay() != nil {
+                Log.info(.topology, tag: "reconfig", "glasses display back after grace — architecture kept")
+                self.attachToGlasses()
+                self.reassertGlassesMirrorIfNeeded()
+            } else {
+                Log.info(.topology, tag: "reconfig", "glasses display still gone after " +
+                    "\(self.displayDropGrace)s grace — tearing down mirror architecture")
+                self.tearDownForDisconnect()
+            }
+        }
+    }
+
+    private func tearDownForDisconnect() {
+        displayDropPending = false
+        displayDropGeneration += 1
+        mirrorRepointTimes.removeAll()
+        Log.info(.system, tag: "env", "at disconnect: \(Diagnostics.stateLine())")
+        Diagnostics.noteDisconnect()
+        teardownMirrorArchitecture(reason: "reconfig:disconnect")
+        sbsEngaged = false
+        teardownIMU()
+    }
+
+    /// Is the glasses' USB device (XREAL Air 2 Pro, VID 0x3318 / PID 0x0432 —
+    /// the ids the Rust driver opens) still in the IORegistry? The USB side
+    /// stays up through a DisplayPort-level drop, so it tells an unplug apart
+    /// from a WindowServer replay blip.
+    private func isGlassesUSBAttached() -> Bool {
+        guard let matching = IOServiceMatching("IOUSBHostDevice") as NSMutableDictionary? else { return false }
+        matching["idVendor"] = 0x3318
+        matching["idProduct"] = 0x0432
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            return false
+        }
+        defer { IOObjectRelease(iterator) }
+        let service = IOIteratorNext(iterator)
+        guard service != 0 else { return false }
+        IOObjectRelease(service)
+        return true
+    }
+
     /// Forwarded from the C-callback trampoline. Re-runs the attach state
     /// machine, and tears the mirror architecture down on a TRUE disconnect
     /// (the glasses' fingerprint left the online list — a mirror-slave
@@ -3341,11 +3574,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // latch, and tear down the IMU. The reconfig events for a replug
         // rebuild everything from scratch — and the guardian pass at the
         // top of attach handles the scramble replay our teardown triggers.
+        if terminating { return }
+
         if architectureUp, !glassesPresent {
-            Log.info(.topology, tag: "reconfig", "glasses gone — tearing down mirror architecture")
-            teardownMirrorArchitecture(reason: "reconfig:disconnect")
-            sbsEngaged = false
-            teardownIMU()
+            handleGlassesDisplayGone()
+        } else if glassesPresent, displayDropPending {
+            displayDropPending = false
+            displayDropGeneration += 1
+            Log.info(.topology, tag: "reconfig", "glasses display back within grace — architecture kept")
+        }
+
+        // A display appearing is a fresh chance for the IMU: give it a full
+        // retry budget. Launching before plugging in used to burn all 10
+        // retries while nothing was connected, then the one try at plug-in
+        // raced the HID enumeration and nothing ever retried again.
+        if imu == nil, flags.contains(.addFlag), !imuInitInFlight {
+            imuRetryCount = 0
         }
 
         // Try to (re)init the IMU on any display change while it's not yet
@@ -3372,6 +3616,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         attachToGlasses()
+        positionRebuildCover()
 
         // POC 4J-3e follow-up: correct a 26.5 glasses-mirror hijack (onto a
         // just-created content virtual during a live recreate) on EVERY settled
